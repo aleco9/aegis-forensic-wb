@@ -173,20 +173,19 @@ uint8_t map_wmi_interface(const std::string& iface, const std::string& model) {
     return AEGIS_BUS_UNKNOWN;
 }
 
-DWORD get_system_disk_number() {
-    char sys_dir[MAX_PATH] = {0};
-    if (GetSystemDirectoryA(sys_dir, MAX_PATH) < 2) {
-        return 0;
+DWORD get_disk_number_for_drive_letter(char letter) {
+    if (!std::isalpha(static_cast<unsigned char>(letter))) {
+        return static_cast<DWORD>(-1);
     }
     char vol_path[16];
-    std::snprintf(vol_path, sizeof(vol_path), "\\\\.\\%c:", sys_dir[0]);
+    std::snprintf(vol_path, sizeof(vol_path), "\\\\.\\%c:", letter);
     HANDLE h = CreateFileA(vol_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        return 0;
+        return static_cast<DWORD>(-1);
     }
     VOLUME_DISK_EXTENTS extents{};
     DWORD bytes = 0;
-    DWORD disk_num = 0;
+    DWORD disk_num = static_cast<DWORD>(-1);
     if (DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, &extents, sizeof(extents), &bytes, nullptr)) {
         if (extents.NumberOfDiskExtents > 0) {
             disk_num = extents.Extents[0].DiskNumber;
@@ -194,6 +193,23 @@ DWORD get_system_disk_number() {
     }
     CloseHandle(h);
     return disk_num;
+}
+
+DWORD get_system_disk_number() {
+    char sys_dir[MAX_PATH] = {0};
+    if (GetSystemDirectoryA(sys_dir, MAX_PATH) < 2) {
+        return 0;
+    }
+    DWORD d = get_disk_number_for_drive_letter(sys_dir[0]);
+    return (d == static_cast<DWORD>(-1)) ? 0 : d;
+}
+
+DWORD get_executable_disk_number() {
+    char exe_path[MAX_PATH] = {0};
+    if (GetModuleFileNameA(nullptr, exe_path, MAX_PATH) < 2) {
+        return static_cast<DWORD>(-1);
+    }
+    return get_disk_number_for_drive_letter(exe_path[0]);
 }
 
 bool parse_physical_drive_index(const char* device_path, DWORD* out_idx) {
@@ -351,6 +367,14 @@ void refresh_mounted_volumes_for_disk(DWORD disk_num) {
             DeviceIoControl(vh, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes, nullptr);
         }
         CloseHandle(vh);
+
+        // Immediately trigger a clean Read-Only remount so Windows Explorer sees the volume ready
+        char root_path[8];
+        std::snprintf(root_path, sizeof(root_path), "%c:\\", v.letter);
+        char vol_name[MAX_PATH] = {0};
+        char fs_name[64] = {0};
+        DWORD fs_flags = 0;
+        GetVolumeInformationA(root_path, vol_name, sizeof(vol_name), nullptr, nullptr, &fs_flags, fs_name, sizeof(fs_name));
     }
 }
 
@@ -505,6 +529,7 @@ extern "C" int aegis_hal_enumerate_devices(
     if (!out_buf || max_count == 0) return 0;
 
     DWORD boot_disk = get_system_disk_number();
+    DWORD exe_disk = get_executable_disk_number();
     auto wmi_disks = query_wmi_disk_drives();
     auto volumes_by_disk = query_volumes_by_disk();
     size_t written = 0;
@@ -547,7 +572,7 @@ extern "C" int aegis_hal_enumerate_devices(
         copy_cstr(d.device_id, sizeof(d.device_id), id);
         copy_cstr(d.device_path, sizeof(d.device_path), path);
         d.sector_size = 512;
-        d.is_boot_disk = (idx == boot_disk) ? 1 : 0;
+        d.is_boot_disk = (idx == boot_disk || (exe_disk != static_cast<DWORD>(-1) && idx == exe_disk)) ? 1 : 0;
 
         std::string ioctl_vendor;
         std::string ioctl_product;

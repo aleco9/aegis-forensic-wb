@@ -977,7 +977,7 @@ pub fn run_standalone_diagnostics(data_dir: &Path) -> DoctorReport {
     let data_dir_writable = data_dir_check.status != DoctorStatus::Fail;
 
     let (devices, virtual_available) = if let Some(ref eng) = engine {
-        (eng.scan_devices().unwrap_or_default(), true)
+        (eng.list_devices_read_only().unwrap_or_default(), true)
     } else {
         (
             OsNativeBlockAdapter.list_devices().unwrap_or_default(),
@@ -1005,7 +1005,7 @@ pub fn run_standalone_diagnostics(data_dir: &Path) -> DoctorReport {
 impl AegisForensicEngine {
     pub fn run_diagnostics(&self) -> AegisResult<DoctorReport> {
         let hal_check = check_native_hal_ffi();
-        let devices = self.scan_devices()?;
+        let devices = self.list_devices_read_only()?;
         let storage_check = check_storage_enumeration(&devices, true);
         let data_dir_check = check_data_dir_and_policy(self.data_dir());
         let audit_check = check_audit_ledger_integrity(Some(self), self.data_dir(), true);

@@ -175,6 +175,35 @@ impl AegisForensicEngine {
         Ok(enabled)
     }
 
+    pub fn list_devices_read_only(&self) -> AegisResult<Vec<StorageDevice>> {
+        let mut physical = self.os_adapter.list_devices().unwrap_or_default();
+        let auth_map = self
+            .authorized_physical_destinations
+            .lock()
+            .expect("authorized_physical_destinations poisoned")
+            .clone();
+        let err_map = self
+            .physical_enforcement_errors
+            .lock()
+            .expect("physical_enforcement_errors poisoned")
+            .clone();
+
+        for dev in &mut physical {
+            if dev.state == DeviceProtectionState::Unprotected {
+                if let Some(reason) = auth_map.get(&dev.device_id) {
+                    dev.state = DeviceProtectionState::AuthorizedDestination;
+                    dev.last_authorization_reason = Some(reason.clone());
+                } else if let Some(err) = err_map.get(&dev.device_id) {
+                    dev.enforcement_error = Some(err.clone());
+                }
+            }
+        }
+
+        let mut virt = self.virtual_adapter.list_devices()?;
+        physical.append(&mut virt);
+        Ok(physical)
+    }
+
     pub fn scan_devices(&self) -> AegisResult<Vec<StorageDevice>> {
         let auto_block = self
             .policy_config

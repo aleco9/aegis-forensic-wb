@@ -194,3 +194,52 @@ def test_aegis_doc_cli_entrypoint(tmp_path: Path) -> None:
         check=True,
     )
     assert "Generated:" in proc.stdout
+
+
+def test_pdf_table_header_inline_code_contrasts_against_dark_header_bg(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Inline code spans inside dark (#0f172a) table headers must not render in #0f172a."""
+    from reportlab.lib import colors
+    from reportlab.platypus import Paragraph, Table
+
+    import aegis_forensics_reports.doc_builder as db
+
+    captured: list[object] = []
+    orig_build = db.SimpleDocTemplate.build
+
+    def spy_build(self, flowables, **kwargs):
+        captured.extend(list(flowables))
+        return orig_build(self, flowables, **kwargs)
+
+    monkeypatch.setattr(db.SimpleDocTemplate, "build", spy_build)
+
+    md_file = tmp_path / "hdr_code.md"
+    md_file.write_text(
+        "# Test\n\n"
+        "| Plataforma | `doctor` | `validate-daubert` |\n"
+        "| :--- | :--- | :--- |\n"
+        "| Linux | PASS | PASS |\n",
+        encoding="utf-8",
+    )
+    pdf_out = tmp_path / "hdr_code.pdf"
+    build_documents_from_markdown(md_file, pdf_out=pdf_out)
+
+    tables = [f for f in captured if isinstance(f, Table)]
+    assert tables
+    gfm_table = tables[-1]
+    dark_hdr_bg = colors.HexColor("#0f172a")
+
+    hdr_frags = []
+    for cell in gfm_table._cellvalues[0]:
+        items = cell if isinstance(cell, (list, tuple)) else [cell]
+        for item in items:
+            if isinstance(item, Paragraph):
+                hdr_frags.extend(item.frags)
+
+    assert any("doctor" in f.text for f in hdr_frags)
+    for frag in hdr_frags:
+        assert frag.textColor != dark_hdr_bg, (
+            f"Table header fragment {frag.text!r} uses #0f172a on #0f172a background (invisible)"
+        )

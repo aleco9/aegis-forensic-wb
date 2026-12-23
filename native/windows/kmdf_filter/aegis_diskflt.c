@@ -145,6 +145,12 @@ int aegis_kmdf_parse_ioctl_buffer(
                 return -2;
             }
 
+            if (data_in >= 3U) {
+                out_irp->parse_error = 1;
+                out_irp->write_direction_flag = 1;
+                return -2;
+            }
+
             if (data_in == 0U || (data_in == 2U && data_transfer_len > 0U)) {
                 out_irp->write_direction_flag = 1;
             }
@@ -161,6 +167,7 @@ int aegis_kmdf_parse_ioctl_buffer(
             size_t current_tf_offset = 0;
             uint16_t length = 0;
             uint16_t ata_flags = 0;
+            uint32_t data_transfer_len = 0;
 
             if (!input_buf) {
                 out_irp->parse_error = 1;
@@ -191,7 +198,9 @@ int aegis_kmdf_parse_ioctl_buffer(
                 return -2;
             }
 
-            if ((ata_flags & 0x0004U) != 0U) {
+            data_transfer_len = read_u32_le(input_buf + 8U);
+            if ((ata_flags & 0x0004U) != 0U ||
+                (data_transfer_len > 0U && (ata_flags & 0x0002U) == 0U)) {
                 out_irp->write_direction_flag = 1;
             }
 

@@ -443,12 +443,36 @@ int main() {
         AEGIS_FILTER_DENY_WRITE_PROTECTED
     );
 
-    /* 10. Boot disk safety invariant: never blocks OS boot disk */
+    /* Boot disk safety invariant: never blocks OS boot disk */
     AegisDiskPolicyContext boot_ctx{1, 1, 0, 0, 0};
     AEGIS_CHECK(aegis_kmdf_evaluate_irp(&boot_ctx, &write_irp) == AEGIS_FILTER_PASS_THROUGH);
     AEGIS_CHECK(
         aegis_kmdf_evaluate_ioctl_buffer(&boot_ctx, AEGIS_IOCTL_SCSI_PASS_THROUGH, 0, nullptr, 0) ==
         AEGIS_FILTER_PASS_THROUGH
+    );
+
+    /* 11. Fail-closed regression: invalid/undefined DataIn (>= 3) & ambiguous ATA transfer flags */
+    auto spt64_invalid_datain = make_spt_buf(false, 56, 6, 3, 512, {0x12, 0, 0, 0, 36, 0});
+    AEGIS_CHECK(
+        aegis_kmdf_evaluate_ioctl_buffer(
+            &ctx,
+            AEGIS_IOCTL_SCSI_PASS_THROUGH,
+            0,
+            spt64_invalid_datain.data(),
+            spt64_invalid_datain.size()) ==
+        AEGIS_FILTER_DENY_WRITE_PROTECTED
+    );
+
+    auto ata64_ambiguous_dir = make_ata_buf(false, 48, 0x0000, 0x00, 0xEC);
+    write_u32_le(ata64_ambiguous_dir.data() + 8, 512);
+    AEGIS_CHECK(
+        aegis_kmdf_evaluate_ioctl_buffer(
+            &ctx,
+            AEGIS_IOCTL_ATA_PASS_THROUGH,
+            0,
+            ata64_ambiguous_dir.data(),
+            ata64_ambiguous_dir.size()) ==
+        AEGIS_FILTER_DENY_WRITE_PROTECTED
     );
 
     std::printf("test_kmdf_filter_logic: ALL PASSED\n");

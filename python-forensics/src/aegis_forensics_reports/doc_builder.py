@@ -535,29 +535,58 @@ def discover_and_register_fonts() -> FontBundle:
 # ---------------------------------------------------------------------------
 
 
-def _inlines_to_rl_xml(inlines: list[InlineNode], mono_font: str) -> str:
+def _inlines_to_rl_xml(
+    inlines: list[InlineNode],
+    mono_font: str,
+    *,
+    code_color: str = "#0f172a",
+    link_color: str = "#0369a1",
+    internal_link_color: str = "#065f46",
+) -> str:
     """Serialize inline AST nodes to ReportLab Paragraph XML, escaping all text first."""
     out: list[str] = []
     for node in inlines:
         if isinstance(node, InlineText):
             out.append(xml_escape(node.text))
         elif isinstance(node, InlineBold):
-            out.append(f"<b>{_inlines_to_rl_xml(node.children, mono_font)}</b>")
+            inner = _inlines_to_rl_xml(
+                node.children,
+                mono_font,
+                code_color=code_color,
+                link_color=link_color,
+                internal_link_color=internal_link_color,
+            )
+            out.append(f"<b>{inner}</b>")
         elif isinstance(node, InlineItalic):
-            out.append(f"<i>{_inlines_to_rl_xml(node.children, mono_font)}</i>")
+            inner = _inlines_to_rl_xml(
+                node.children,
+                mono_font,
+                code_color=code_color,
+                link_color=link_color,
+                internal_link_color=internal_link_color,
+            )
+            out.append(f"<i>{inner}</i>")
         elif isinstance(node, InlineCode):
             escaped_code = xml_escape(node.code)
             out.append(
-                f'<font name="{xml_escape(mono_font)}" size="8.5" color="#0f172a">'
-                f"{escaped_code}</font>"
+                f'<font name="{xml_escape(mono_font)}" size="8.5" '
+                f'color="{xml_escape(code_color)}">{escaped_code}</font>'
             )
         elif isinstance(node, InlineLink):
-            label_xml = _inlines_to_rl_xml(node.label, mono_font)
+            label_xml = _inlines_to_rl_xml(
+                node.label,
+                mono_font,
+                code_color=code_color,
+                link_color=link_color,
+                internal_link_color=internal_link_color,
+            )
             url_esc = xml_escape(node.url)
             if node.url.startswith(("http://", "https://")):
-                out.append(f'<font color="#0369a1">{label_xml}</font> ({url_esc})')
+                out.append(
+                    f'<font color="{xml_escape(link_color)}">{label_xml}</font> ({url_esc})'
+                )
             else:
-                out.append(f'<font color="#065f46">{label_xml}</font>')
+                out.append(f'<font color="{xml_escape(internal_link_color)}">{label_xml}</font>')
     return "".join(out)
 
 
@@ -877,7 +906,16 @@ def render_pdf_from_ast(
             col_widths = _compute_col_widths(block, content_width)
             table_data: list[list[Paragraph]] = []
             hdr_row = [
-                Paragraph(_inlines_to_rl_xml(h, fonts.mono_regular), st["table_hdr"])
+                Paragraph(
+                    _inlines_to_rl_xml(
+                        h,
+                        fonts.mono_regular,
+                        code_color="#e2e8f0",
+                        link_color="#7dd3fc",
+                        internal_link_color="#6ee7b7",
+                    ),
+                    st["table_hdr"],
+                )
                 for h in block.headers
             ]
             table_data.append(hdr_row)

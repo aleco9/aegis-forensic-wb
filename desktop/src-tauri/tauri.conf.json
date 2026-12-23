@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Aegis Forensic Write Blocker",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "org.aegisforensics.wb",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -33,6 +33,32 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "../../deploy/linux/99-aegis-forensic-wb.rules": "deploy/linux/99-aegis-forensic-wb.rules",
+      "../../deploy/linux/aegis-wb-daemon.service": "deploy/linux/aegis-wb-daemon.service",
+      "../../deploy/macos/org.aegisforensics.wb.plist": "deploy/macos/org.aegisforensics.wb.plist",
+      "../../deploy/windows/install-driver-testsign.ps1": "deploy/windows/install-driver-testsign.ps1",
+      "../../native/windows/kmdf_filter/aegis_diskflt.inf": "deploy/windows/aegis_diskflt.inf"
+    },
+    "macOS": {
+      "minimumSystemVersion": "12.0"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0"
+        ],
+        "section": "utils",
+        "priority": "optional",
+        "files": {
+          "/etc/udev/rules.d/99-aegis-forensic-wb.rules": "../../deploy/linux/99-aegis-forensic-wb.rules",
+          "/lib/systemd/system/aegis-wb-daemon.service": "../../deploy/linux/aegis-wb-daemon.service"
+        },
+        "postInstallScript": "../../deploy/linux/deb/postinst",
+        "preRemoveScript": "../../deploy/linux/deb/prerm"
+      }
+    }
   }
 }

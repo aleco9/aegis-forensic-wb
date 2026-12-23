@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+if [ ! -e /usr/local/bin/aegis-daemon ] && [ -x /usr/bin/aegis-daemon ]; then
+    mkdir -p /usr/local/bin || true
+    ln -sf /usr/bin/aegis-daemon /usr/local/bin/aegis-daemon || true
+fi
+
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules || true
+    udevadm trigger --subsystem-match=block || true
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+fi
+
+exit 0

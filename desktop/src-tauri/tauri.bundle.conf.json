@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/aegis-wb",
+      "binaries/aegis-daemon"
+    ]
+  }
+}

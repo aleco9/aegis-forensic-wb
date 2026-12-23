@@ -1,9 +1,22 @@
 #include "aegis_diskflt.h"
 
+#include <string.h>
+
 /*
- * Pure C policy engine shared by both the Windows WDK KMDF UpperDisk Filter Driver
- * and the cross-platform userspace verification test suite (CTest).
+ * Pure C policy & pass-through parser engine shared by both the Windows WDK KMDF
+ * UpperDisk Filter Driver and the cross-platform userspace verification test suite (CTest).
  */
+
+static uint16_t read_u16_le(const uint8_t* p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_u32_le(const uint8_t* p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
 
 static int is_scsi_opcode_read_only(uint8_t op) {
     switch (op) {
@@ -24,29 +37,230 @@ static int is_scsi_opcode_read_only(uint8_t op) {
     }
 }
 
-static int is_ata_opcode_read_only(uint8_t op) {
+static int is_ata_opcode_read_only(uint8_t op, uint8_t sub_op) {
     switch (op) {
         case 0x20: /* READ SECTORS */
         case 0x24: /* READ SECTORS EXT */
         case 0x25: /* READ DMA EXT */
         case 0x27: /* READ NATIVE MAX EXT */
         case 0x60: /* READ FPDMA QUEUED */
-        case 0xB0: /* SMART READ */
         case 0xC8: /* READ DMA */
         case 0xEC: /* IDENTIFY DEVICE */
         case 0xF8: /* READ NATIVE MAX */
             return 1;
+        case 0xB0: /* SMART */
+            return (sub_op == 0x00U || sub_op == 0xD0U || sub_op == 0xD1U ||
+                    sub_op == 0xD5U || sub_op == 0xDAU) ? 1 : 0;
+        case 0xB1: /* DEVICE CONFIGURATION OVERLAY */
+            return (sub_op == 0xC2U) ? 1 : 0;
         default:
             return 0;
     }
 }
 
-static int is_nvme_opcode_read_only(uint8_t op) {
-    switch (op) {
-        case 0x02: /* READ / GET LOG PAGE */
-        case 0x06: /* IDENTIFY */
-        case 0x0A: /* GET FEATURES */
-            return 1;
+static int is_nvme_opcode_read_only(uint8_t op, uint8_t is_admin) {
+    if (is_admin) {
+        switch (op) {
+            case 0x02: /* GET LOG PAGE */
+            case 0x06: /* IDENTIFY */
+            case 0x0A: /* GET FEATURES */
+                return 1;
+            default:
+                return 0;
+        }
+    }
+    /* NVM I/O Command Set: only READ (0x02) is read-only; 0x06 is NVM WRITE UNCORRECTABLE / non-Admin */
+    return (op == 0x02U) ? 1 : 0;
+}
+
+static void unwrap_sat_cdb(const uint8_t* cdb, size_t cdb_len, AegisIrpDescriptor* out_irp) {
+    if (out_irp->scsi_cdb_opcode == 0xA1U && cdb_len >= 12U) {
+        out_irp->has_ata_cmd = 1;
+        out_irp->ata_sub_opcode = cdb[3]; /* Features */
+        out_irp->ata_opcode = cdb[9];     /* ATA Command */
+    } else if (out_irp->scsi_cdb_opcode == 0x85U && cdb_len >= 16U) {
+        out_irp->has_ata_cmd = 1;
+        out_irp->ata_sub_opcode = cdb[4]; /* Features (7:0) */
+        out_irp->ata_opcode = cdb[14];    /* ATA Command */
+    }
+}
+
+int aegis_kmdf_parse_ioctl_buffer(
+    uint32_t ioctl_code,
+    uint8_t is_32bit_process,
+    const uint8_t* input_buf,
+    size_t input_len,
+    AegisIrpDescriptor* out_irp
+) {
+    if (!out_irp) {
+        return -1;
+    }
+
+    memset(out_irp, 0, sizeof(*out_irp));
+    out_irp->major_function = AEGIS_IRP_MJ_DEVICE_CONTROL;
+    out_irp->ioctl_code = ioctl_code;
+
+    switch (ioctl_code) {
+        case AEGIS_IOCTL_SCSI_PASS_THROUGH:
+        case AEGIS_IOCTL_SCSI_PASS_THROUGH_DIRECT: {
+            size_t cdb_offset = 0;
+            uint16_t length = 0;
+            uint8_t cdb_length = 0;
+            uint8_t data_in = 0;
+            uint32_t data_transfer_len = 0;
+
+            if (!input_buf) {
+                out_irp->parse_error = 1;
+                return -1;
+            }
+            if (input_len < 2U) {
+                out_irp->parse_error = 1;
+                return -2;
+            }
+
+            length = read_u16_le(input_buf);
+            if (is_32bit_process == 1U) {
+                if (length != 44U || input_len < 44U) {
+                    out_irp->parse_error = 1;
+                    return -2;
+                }
+                cdb_offset = 28U;
+            } else if (is_32bit_process == 0U) {
+                if (length != 56U || input_len < 56U) {
+                    out_irp->parse_error = 1;
+                    return -2;
+                }
+                cdb_offset = 36U;
+            } else {
+                out_irp->parse_error = 1;
+                return -2;
+            }
+
+            cdb_length = input_buf[6];
+            data_in = input_buf[8];
+            data_transfer_len = read_u32_le(input_buf + 12);
+
+            if (cdb_length < 1U || cdb_length > 16U || (size_t)cdb_length > (input_len - cdb_offset)) {
+                out_irp->parse_error = 1;
+                return -2;
+            }
+
+            if (data_in == 0U || (data_in == 2U && data_transfer_len > 0U)) {
+                out_irp->write_direction_flag = 1;
+            }
+
+            out_irp->has_scsi_cdb = 1;
+            out_irp->scsi_cdb_opcode = input_buf[cdb_offset];
+            out_irp->scsi_sub_opcode = (cdb_length > 1U) ? input_buf[cdb_offset + 1U] : 0U;
+            unwrap_sat_cdb(input_buf + cdb_offset, (size_t)cdb_length, out_irp);
+            return 0;
+        }
+
+        case AEGIS_IOCTL_ATA_PASS_THROUGH:
+        case AEGIS_IOCTL_ATA_PASS_THROUGH_DIRECT: {
+            size_t current_tf_offset = 0;
+            uint16_t length = 0;
+            uint16_t ata_flags = 0;
+
+            if (!input_buf) {
+                out_irp->parse_error = 1;
+                return -1;
+            }
+            if (input_len < 4U) {
+                out_irp->parse_error = 1;
+                return -2;
+            }
+
+            length = read_u16_le(input_buf);
+            ata_flags = read_u16_le(input_buf + 2);
+
+            if (is_32bit_process == 1U) {
+                if (length != 40U || input_len < 40U) {
+                    out_irp->parse_error = 1;
+                    return -2;
+                }
+                current_tf_offset = 32U;
+            } else if (is_32bit_process == 0U) {
+                if (length != 48U || input_len < 48U) {
+                    out_irp->parse_error = 1;
+                    return -2;
+                }
+                current_tf_offset = 40U;
+            } else {
+                out_irp->parse_error = 1;
+                return -2;
+            }
+
+            if ((ata_flags & 0x0004U) != 0U) {
+                out_irp->write_direction_flag = 1;
+            }
+
+            out_irp->has_ata_cmd = 1;
+            out_irp->ata_sub_opcode = input_buf[current_tf_offset + 0U]; /* Features */
+            out_irp->ata_opcode = input_buf[current_tf_offset + 6U];     /* Command */
+            return 0;
+        }
+
+        case AEGIS_IOCTL_STORAGE_PROTOCOL_COMMAND: {
+            uint32_t version = 0;
+            uint32_t length = 0;
+            uint32_t protocol_type = 0;
+            uint32_t command_length = 0;
+            uint32_t data_to_device_len = 0;
+            uint32_t command_specific = 0;
+
+            if (!input_buf) {
+                out_irp->parse_error = 1;
+                return -1;
+            }
+            if (input_len < 73U) {
+                out_irp->parse_error = 1;
+                return -2;
+            }
+
+            version = read_u32_le(input_buf + 0U);
+            length = read_u32_le(input_buf + 4U);
+            protocol_type = read_u32_le(input_buf + 8U);
+            command_length = read_u32_le(input_buf + 24U);
+            data_to_device_len = read_u32_le(input_buf + 32U);
+            command_specific = read_u32_le(input_buf + 56U);
+
+            if (version != 1U || length < 72U || command_length < 1U ||
+                (size_t)command_length > (input_len - 72U)) {
+                out_irp->parse_error = 1;
+                return -2;
+            }
+
+            if (data_to_device_len > 0U) {
+                out_irp->write_direction_flag = 1;
+            }
+
+            if (protocol_type == 3U) { /* NVMe */
+                if (command_length < 4U || (command_specific != 1U && command_specific != 2U)) {
+                    out_irp->parse_error = 1;
+                    return -2;
+                }
+                out_irp->has_nvme_cmd = 1;
+                out_irp->nvme_opcode = input_buf[72];
+                out_irp->nvme_is_admin = (command_specific == 1U) ? 1U : 0U;
+                return 0;
+            } else if (protocol_type == 1U) { /* SCSI */
+                out_irp->has_scsi_cdb = 1;
+                out_irp->scsi_cdb_opcode = input_buf[72];
+                out_irp->scsi_sub_opcode = (command_length > 1U) ? input_buf[73] : 0U;
+                unwrap_sat_cdb(input_buf + 72U, (size_t)command_length, out_irp);
+                return 0;
+            } else if (protocol_type == 2U) { /* ATA */
+                out_irp->has_ata_cmd = 1;
+                out_irp->ata_opcode = input_buf[72];
+                out_irp->ata_sub_opcode = (command_length > 1U) ? input_buf[73] : 0U;
+                return 0;
+            } else {
+                out_irp->parse_error = 1;
+                return -2;
+            }
+        }
+
         default:
             return 0;
     }
@@ -80,29 +294,69 @@ AegisFilterAction aegis_kmdf_evaluate_irp(
                 ctx->blocked_trim_count++;
                 return AEGIS_FILTER_DENY_WRITE_PROTECTED;
 
+            case AEGIS_IOCTL_DISK_SET_DRIVE_LAYOUT:
+            case AEGIS_IOCTL_DISK_FORMAT_TRACKS:
             case AEGIS_IOCTL_DISK_SET_DRIVE_LAYOUT_EX:
+            case AEGIS_IOCTL_DISK_CREATE_DISK:
+            case AEGIS_IOCTL_DISK_DELETE_DRIVE_LAYOUT:
                 ctx->blocked_write_count++;
                 return AEGIS_FILTER_DENY_WRITE_PROTECTED;
 
+            default:
+                break;
+        }
+
+        if (irp->parse_error || irp->write_direction_flag) {
+            ctx->blocked_passthrough_count++;
+            return AEGIS_FILTER_DENY_WRITE_PROTECTED;
+        }
+
+        switch (irp->ioctl_code) {
             case AEGIS_IOCTL_SCSI_PASS_THROUGH:
             case AEGIS_IOCTL_SCSI_PASS_THROUGH_DIRECT:
-                if (irp->has_scsi_cdb && is_scsi_opcode_read_only(irp->scsi_cdb_opcode)) {
-                    return AEGIS_FILTER_PASS_THROUGH;
+                if (irp->has_scsi_cdb) {
+                    if (irp->scsi_cdb_opcode == 0xA1U || irp->scsi_cdb_opcode == 0x85U) {
+                        if (irp->has_ata_cmd &&
+                            is_ata_opcode_read_only(irp->ata_opcode, irp->ata_sub_opcode)) {
+                            return AEGIS_FILTER_PASS_THROUGH;
+                        }
+                        ctx->blocked_passthrough_count++;
+                        return AEGIS_FILTER_DENY_WRITE_PROTECTED;
+                    }
+                    if (is_scsi_opcode_read_only(irp->scsi_cdb_opcode)) {
+                        return AEGIS_FILTER_PASS_THROUGH;
+                    }
                 }
                 ctx->blocked_passthrough_count++;
                 return AEGIS_FILTER_DENY_WRITE_PROTECTED;
 
             case AEGIS_IOCTL_ATA_PASS_THROUGH:
             case AEGIS_IOCTL_ATA_PASS_THROUGH_DIRECT:
-                if (irp->has_ata_cmd && is_ata_opcode_read_only(irp->ata_opcode)) {
+                if (irp->has_ata_cmd &&
+                    is_ata_opcode_read_only(irp->ata_opcode, irp->ata_sub_opcode)) {
                     return AEGIS_FILTER_PASS_THROUGH;
                 }
                 ctx->blocked_passthrough_count++;
                 return AEGIS_FILTER_DENY_WRITE_PROTECTED;
 
             case AEGIS_IOCTL_STORAGE_PROTOCOL_COMMAND:
-                if (irp->has_nvme_cmd && is_nvme_opcode_read_only(irp->nvme_opcode)) {
-                    return AEGIS_FILTER_PASS_THROUGH;
+                if (irp->has_nvme_cmd) {
+                    if (is_nvme_opcode_read_only(irp->nvme_opcode, irp->nvme_is_admin)) {
+                        return AEGIS_FILTER_PASS_THROUGH;
+                    }
+                } else if (irp->has_scsi_cdb) {
+                    if (irp->scsi_cdb_opcode == 0xA1U || irp->scsi_cdb_opcode == 0x85U) {
+                        if (irp->has_ata_cmd &&
+                            is_ata_opcode_read_only(irp->ata_opcode, irp->ata_sub_opcode)) {
+                            return AEGIS_FILTER_PASS_THROUGH;
+                        }
+                    } else if (is_scsi_opcode_read_only(irp->scsi_cdb_opcode)) {
+                        return AEGIS_FILTER_PASS_THROUGH;
+                    }
+                } else if (irp->has_ata_cmd) {
+                    if (is_ata_opcode_read_only(irp->ata_opcode, irp->ata_sub_opcode)) {
+                        return AEGIS_FILTER_PASS_THROUGH;
+                    }
                 }
                 ctx->blocked_passthrough_count++;
                 return AEGIS_FILTER_DENY_WRITE_PROTECTED;
@@ -113,6 +367,21 @@ AegisFilterAction aegis_kmdf_evaluate_irp(
     }
 
     return AEGIS_FILTER_PASS_THROUGH;
+}
+
+AegisFilterAction aegis_kmdf_evaluate_ioctl_buffer(
+    AegisDiskPolicyContext* ctx,
+    uint32_t ioctl_code,
+    uint8_t is_32bit_process,
+    const uint8_t* input_buf,
+    size_t input_len
+) {
+    AegisIrpDescriptor irp;
+    if (!ctx) {
+        return AEGIS_FILTER_DENY_WRITE_PROTECTED;
+    }
+    aegis_kmdf_parse_ioctl_buffer(ioctl_code, is_32bit_process, input_buf, input_len, &irp);
+    return aegis_kmdf_evaluate_irp(ctx, &irp);
 }
 
 #ifdef _KERNEL_MODE
@@ -164,7 +433,9 @@ VOID AegisEvtIoWrite(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_t L
     UNREFERENCED_PARAMETER(Length);
     WDFDEVICE device = WdfIoQueueGetDevice(Queue);
     AegisDiskPolicyContext* ctx = AegisGetDeviceContext(device);
-    AegisIrpDescriptor irp = { AEGIS_IRP_MJ_WRITE, 0, 0, 0, 0, 0, 0, 0 };
+    AegisIrpDescriptor irp;
+    memset(&irp, 0, sizeof(irp));
+    irp.major_function = AEGIS_IRP_MJ_WRITE;
 
     if (aegis_kmdf_evaluate_irp(ctx, &irp) == AEGIS_FILTER_DENY_WRITE_PROTECTED) {
         WdfRequestComplete(Request, STATUS_MEDIA_WRITE_PROTECTED);
@@ -186,12 +457,26 @@ VOID AegisEvtIoDeviceControl(
     _In_ ULONG IoControlCode
 ) {
     UNREFERENCED_PARAMETER(OutputBufferLength);
-    UNREFERENCED_PARAMETER(InputBufferLength);
     WDFDEVICE device = WdfIoQueueGetDevice(Queue);
     AegisDiskPolicyContext* ctx = AegisGetDeviceContext(device);
-    AegisIrpDescriptor irp = { AEGIS_IRP_MJ_DEVICE_CONTROL, IoControlCode, 0, 0, 0, 0, 0, 0 };
+    uint8_t is_32bit = WdfRequestIsFrom32BitProcess(Request) ? 1U : 0U;
+    PVOID inputBuf = NULL;
+    size_t actualLen = 0;
 
-    if (aegis_kmdf_evaluate_irp(ctx, &irp) == AEGIS_FILTER_DENY_WRITE_PROTECTED) {
+    if (InputBufferLength > 0) {
+        NTSTATUS status = WdfRequestRetrieveInputBuffer(Request, 0, &inputBuf, &actualLen);
+        if (!NT_SUCCESS(status)) {
+            inputBuf = NULL;
+            actualLen = 0;
+        }
+    }
+
+    if (aegis_kmdf_evaluate_ioctl_buffer(
+            ctx,
+            (uint32_t)IoControlCode,
+            is_32bit,
+            (const uint8_t*)inputBuf,
+            actualLen) == AEGIS_FILTER_DENY_WRITE_PROTECTED) {
         WdfRequestComplete(Request, STATUS_MEDIA_WRITE_PROTECTED);
         return;
     }

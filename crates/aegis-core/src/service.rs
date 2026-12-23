@@ -37,6 +37,7 @@ pub struct AegisForensicEngine {
     policy_store: JsonPolicyStore,
     policy_config: Mutex<PersistedPolicyConfig>,
     examiner: Mutex<ExaminerProfile>,
+    data_dir: PathBuf,
     virtual_workdir: PathBuf,
 }
 
@@ -91,6 +92,7 @@ impl AegisForensicEngine {
             policy_store,
             policy_config: Mutex::new(policy_config),
             examiner: Mutex::new(ExaminerProfile::default()),
+            data_dir: dir,
             virtual_workdir,
         };
 
@@ -103,6 +105,10 @@ impl AegisForensicEngine {
         );
 
         Ok(engine)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     pub fn examiner(&self) -> ExaminerProfile {

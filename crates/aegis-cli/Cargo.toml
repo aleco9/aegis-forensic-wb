@@ -13,3 +13,6 @@ path = "src/main.rs"
 aegis-core = { path = "../aegis-core" }
 clap.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

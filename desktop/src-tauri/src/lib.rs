@@ -4,18 +4,169 @@ use aegis_core::domain::{
     ExaminerProfile, MultiHashDigest, RawAcquisitionReport, StorageDevice,
 };
 use aegis_core::{AegisForensicEngine, CommandProtocol, EngineStatus};
-use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
+
+pub const DEFAULT_DAEMON_ADDR: &str = "127.0.0.1:17420";
 
 pub struct AppState {
     pub engine: Arc<AegisForensicEngine>,
+    pub data_dir: PathBuf,
+    pub daemon_data_dir: PathBuf,
+    pub daemon_addr: String,
+    pub daemon_child: Mutex<Option<Child>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeInfo {
+    pub version: String,
+    pub data_dir: String,
+    pub daemon_data_dir: String,
+    pub daemon_url: String,
+    pub daemon_running: bool,
+    pub daemon_managed_by_gui: bool,
+    pub cli_binary_path: Option<String>,
+    pub daemon_binary_path: Option<String>,
+}
+
+pub fn isolated_daemon_data_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon")
+}
+
+pub fn resolve_data_dir(app_data_dir: Option<PathBuf>) -> PathBuf {
+    if let Ok(env_dir) = std::env::var("AEGIS_DATA_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    app_data_dir.unwrap_or_else(|| std::env::temp_dir().join("aegis-forensic-wb-desktop"))
+}
+
+fn platform_binary_filename(name: &str) -> String {
+    if cfg!(windows) && !name.ends_with(".exe") {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn discover_binary_in_dirs(name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let filename = platform_binary_filename(name);
+    for dir in search_dirs {
+        let candidate = dir.join(&filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn discover_binary(name: &str) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(parent) = exe_path.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path_var));
+    }
+    discover_binary_in_dirs(name, &dirs)
+}
+
+pub fn is_daemon_listening(addr: &str) -> bool {
+    let Ok(sock_addr) = addr.parse::<SocketAddr>() else {
+        return false;
+    };
+    TcpStream::connect_timeout(&sock_addr, Duration::from_millis(150)).is_ok()
+}
+
+pub fn build_runtime_info(
+    data_dir: &Path,
+    daemon_data_dir: &Path,
+    daemon_addr: &str,
+    daemon_running: bool,
+    daemon_managed_by_gui: bool,
+    cli_binary_path: Option<PathBuf>,
+    daemon_binary_path: Option<PathBuf>,
+) -> RuntimeInfo {
+    RuntimeInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        data_dir: data_dir.display().to_string(),
+        daemon_data_dir: daemon_data_dir.display().to_string(),
+        daemon_url: format!("http://{daemon_addr}"),
+        daemon_running,
+        daemon_managed_by_gui,
+        cli_binary_path: cli_binary_path.map(|p| p.display().to_string()),
+        daemon_binary_path: daemon_binary_path.map(|p| p.display().to_string()),
+    }
+}
+
+fn spawn_managed_daemon(daemon_addr: &str, daemon_data_dir: &Path) -> Option<Child> {
+    let bin = discover_binary("aegis-daemon")?;
+    let _ = std::fs::create_dir_all(daemon_data_dir);
+    Command::new(bin)
+        .env("AEGIS_DATA_DIR", daemon_data_dir)
+        .env("AEGIS_BIND_ADDR", daemon_addr)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+fn terminate_managed_daemon(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut guard) = state.daemon_child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 }
 
 #[tauri::command]
 fn get_status(state: State<'_, AppState>) -> Result<EngineStatus, String> {
     state.engine.status().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfo {
+    let mut managed_running = false;
+    if let Ok(mut guard) = state.daemon_child.lock() {
+        if let Some(child) = guard.as_mut() {
+            match child.try_wait() {
+                Ok(None) => managed_running = true,
+                Ok(Some(_)) | Err(_) => {
+                    *guard = None;
+                }
+            }
+        }
+    }
+    let daemon_running = managed_running || is_daemon_listening(&state.daemon_addr);
+    build_runtime_info(
+        &state.data_dir,
+        &state.daemon_data_dir,
+        &state.daemon_addr,
+        daemon_running,
+        managed_running,
+        discover_binary("aegis-wb"),
+        discover_binary("aegis-daemon"),
+    )
 }
 
 #[tauri::command]
@@ -126,16 +277,33 @@ fn acquire_raw(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let data_dir = std::env::temp_dir().join("aegis-forensic-wb-desktop");
-    let engine = Arc::new(
-        AegisForensicEngine::new(&data_dir).expect("Failed to initialize AegisForensicEngine"),
-    );
-    let tray_engine = engine.clone();
-
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .manage(AppState { engine })
-        .setup(move |app| {
+        .setup(|app| {
+            let data_dir = resolve_data_dir(app.path().app_data_dir().ok());
+            let _ = std::fs::create_dir_all(&data_dir);
+            let daemon_data_dir = isolated_daemon_data_dir(&data_dir);
+
+            let engine = Arc::new(
+                AegisForensicEngine::new(&data_dir)
+                    .expect("Failed to initialize AegisForensicEngine"),
+            );
+            let tray_engine = engine.clone();
+
+            let daemon_child = if is_daemon_listening(DEFAULT_DAEMON_ADDR) {
+                None
+            } else {
+                spawn_managed_daemon(DEFAULT_DAEMON_ADDR, &daemon_data_dir)
+            };
+
+            app.manage(AppState {
+                engine,
+                data_dir,
+                daemon_data_dir,
+                daemon_addr: DEFAULT_DAEMON_ADDR.to_string(),
+                daemon_child: Mutex::new(daemon_child),
+            });
+
             let show_i = MenuItem::with_id(app, "show", "Abrir Consola DFIR", true, None::<&str>)?;
             let block_all_i = MenuItem::with_id(
                 app,
@@ -147,7 +315,6 @@ pub fn run() {
             let quit_i = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_i, &block_all_i, &quit_i])?;
 
-            let engine_for_menu = tray_engine.clone();
             let _tray = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip("Aegis Forensic Write Blocker — Proteccion Activa")
@@ -159,9 +326,10 @@ pub fn run() {
                         }
                     }
                     "block_all" => {
-                        let _ = engine_for_menu.block_all_external();
+                        let _ = tray_engine.block_all_external();
                     }
                     "quit" => {
+                        terminate_managed_daemon(app);
                         app.exit(0);
                     }
                     _ => {}
@@ -171,6 +339,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_status,
+            get_runtime_info,
             scan_devices,
             block_device,
             authorize_destination,
@@ -183,8 +352,14 @@ pub fn run() {
             hash_file,
             acquire_raw,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Aegis Forensic Write Blocker Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building Aegis Forensic Write Blocker Tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            terminate_managed_daemon(app_handle);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -199,5 +374,64 @@ mod tests {
         let status = engine.status().unwrap();
         assert!(status.audit_chain_valid);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_data_dir_is_strictly_isolated_from_gui_data_dir() {
+        let gui_dir = PathBuf::from("/var/lib/aegis-gui");
+        let daemon_dir = isolated_daemon_data_dir(&gui_dir);
+        assert_ne!(gui_dir, daemon_dir);
+        assert_eq!(daemon_dir, PathBuf::from("/var/lib/aegis-gui/daemon"));
+    }
+
+    #[test]
+    fn sidecar_discovery_locates_binary_in_preferred_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "aegis-sidecar-discovery-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("sibling");
+        let dir_b = base.join("fallback");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let daemon_name = platform_binary_filename("aegis-daemon");
+        let expected = dir_a.join(&daemon_name);
+        std::fs::write(&expected, b"stub").unwrap();
+        std::fs::write(dir_b.join(&daemon_name), b"older").unwrap();
+
+        let found = discover_binary_in_dirs("aegis-daemon", &[dir_a.clone(), dir_b.clone()]);
+        assert_eq!(found, Some(expected));
+        assert_eq!(
+            discover_binary_in_dirs("nonexistent-bin", &[dir_a, dir_b]),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_info_serializes_with_isolated_daemon_paths() {
+        let data_dir = PathBuf::from("/tmp/aegis-gui-data");
+        let daemon_data_dir = isolated_daemon_data_dir(&data_dir);
+        let info = build_runtime_info(
+            &data_dir,
+            &daemon_data_dir,
+            DEFAULT_DAEMON_ADDR,
+            true,
+            true,
+            Some(PathBuf::from("/usr/local/bin/aegis-wb")),
+            Some(PathBuf::from("/usr/local/bin/aegis-daemon")),
+        );
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.daemon_url, "http://127.0.0.1:17420");
+        assert!(info.daemon_running);
+        assert!(info.daemon_managed_by_gui);
+        assert_ne!(info.data_dir, info.daemon_data_dir);
+
+        let json = serde_json::to_string(&info).unwrap();
+        assert!(json.contains("\"daemon_managed_by_gui\":true"));
+        assert!(json.contains("\"daemon_url\":\"http://127.0.0.1:17420\""));
     }
 }

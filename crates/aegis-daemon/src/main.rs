@@ -81,6 +81,16 @@ async fn get_status(
     Ok(Json(serde_json::to_value(status).unwrap()))
 }
 
+async fn get_doctor(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    let report = state
+        .engine
+        .run_diagnostics()
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(serde_json::to_value(report).unwrap()))
+}
+
 async fn get_devices(
     State(state): State<Arc<DaemonState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
@@ -225,6 +235,7 @@ pub fn build_router(engine: Arc<AegisForensicEngine>) -> Router {
 
     Router::new()
         .route("/api/v1/status", get(get_status))
+        .route("/api/v1/doctor", get(get_doctor))
         .route("/api/v1/devices", get(get_devices))
         .route("/api/v1/devices/block", post(post_block))
         .route("/api/v1/devices/authorize-dest", post(post_authorize_dest))
@@ -299,6 +310,20 @@ mod tests {
         .await;
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "status resp: {resp}");
         assert!(resp.contains("\"audit_chain_valid\":true"));
+
+        // 1b. GET /api/v1/doctor
+        let doc_resp = send_http(
+            addr,
+            "GET /api/v1/doctor HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            doc_resp.starts_with("HTTP/1.1 200 OK"),
+            "doctor resp: {doc_resp}"
+        );
+        assert!(doc_resp.contains("\"native_hal_ffi\""));
+        assert!(doc_resp.contains("\"audit_ledger_integrity\""));
+        assert!(doc_resp.contains("\"total\":7"));
 
         // 2. GET /api/v1/devices includes USB, SATA, and NVMe virtual witness media
         let dev_resp = send_http(

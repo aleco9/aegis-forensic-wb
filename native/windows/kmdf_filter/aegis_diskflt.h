@@ -1,6 +1,7 @@
 #ifndef AEGIS_DISKFLT_H
 #define AEGIS_DISKFLT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -22,8 +23,12 @@ extern "C" {
 #define AEGIS_IOCTL_SCSI_PASS_THROUGH_DIRECT           0x0004D014U
 #define AEGIS_IOCTL_ATA_PASS_THROUGH                   0x0004D02CU
 #define AEGIS_IOCTL_ATA_PASS_THROUGH_DIRECT            0x0004D030U
-#define AEGIS_IOCTL_STORAGE_PROTOCOL_COMMAND           0x002D1400U /* NVMe pass-through */
+#define AEGIS_IOCTL_STORAGE_PROTOCOL_COMMAND           0x002D1400U /* NVMe/SCSI/ATA pass-through */
+#define AEGIS_IOCTL_DISK_SET_DRIVE_LAYOUT              0x0007C010U
+#define AEGIS_IOCTL_DISK_FORMAT_TRACKS                 0x0007C018U
 #define AEGIS_IOCTL_DISK_SET_DRIVE_LAYOUT_EX           0x0007C054U
+#define AEGIS_IOCTL_DISK_CREATE_DISK                   0x0007C058U
+#define AEGIS_IOCTL_DISK_DELETE_DRIVE_LAYOUT           0x0007C100U
 
 typedef enum AegisFilterAction {
     AEGIS_FILTER_PASS_THROUGH = 0,
@@ -47,15 +52,47 @@ typedef struct AegisIrpDescriptor {
     uint8_t has_scsi_cdb;
     uint8_t has_ata_cmd;
     uint8_t has_nvme_cmd;
+    uint8_t scsi_sub_opcode;
+    uint8_t ata_sub_opcode;
+    uint8_t nvme_is_admin;
+    uint8_t write_direction_flag;
+    uint8_t parse_error;
 } AegisIrpDescriptor;
 
 /**
+ * Parses a raw IOCTL input buffer into an AegisIrpDescriptor using strict 32-bit vs 64-bit
+ * struct ABI validation, bounds checking, data-direction guards, and SAT 0xA1/0x85 unwrapping.
+ * Returns 0 on success (or non-pass-through IOCTL), non-zero (-1/-2) on malformed/NULL input
+ * while setting out_irp->parse_error = 1.
+ */
+int aegis_kmdf_parse_ioctl_buffer(
+    uint32_t ioctl_code,
+    uint8_t is_32bit_process,
+    const uint8_t* input_buf,
+    size_t input_len,
+    AegisIrpDescriptor* out_irp
+);
+
+/**
  * Evaluates an incoming IRP against the per-disk forensic write-block policy.
- * Always fails closed on mutating writes, TRIM/UNMAP, layout changes, and mutating pass-through CDBs.
+ * Always fails closed on mutating writes, TRIM/UNMAP, layout changes, parse errors,
+ * write-direction flags, and mutating pass-through CDBs.
  */
 AegisFilterAction aegis_kmdf_evaluate_irp(
     AegisDiskPolicyContext* ctx,
     const AegisIrpDescriptor* irp
+);
+
+/**
+ * Parses a raw IOCTL input buffer via aegis_kmdf_parse_ioctl_buffer and evaluates it
+ * against the forensic write-block policy via aegis_kmdf_evaluate_irp.
+ */
+AegisFilterAction aegis_kmdf_evaluate_ioctl_buffer(
+    AegisDiskPolicyContext* ctx,
+    uint32_t ioctl_code,
+    uint8_t is_32bit_process,
+    const uint8_t* input_buf,
+    size_t input_len
 );
 
 #ifdef __cplusplus

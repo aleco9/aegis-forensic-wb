@@ -1,6 +1,7 @@
 pub mod adapters;
 pub mod audit;
 pub mod crypto;
+pub mod diagnostics;
 pub mod domain;
 pub mod patterns;
 pub mod ports;
@@ -8,6 +9,9 @@ pub mod service;
 pub mod validation;
 
 pub use aegis_hal_ffi::{BusType, CommandClassification, CommandProtocol, CommandVerdict};
+pub use diagnostics::{
+    run_standalone_diagnostics, DoctorCheck, DoctorReport, DoctorStatus, DoctorSummary,
+};
 pub use service::{AegisForensicEngine, EngineStatus};
 
 #[cfg(test)]

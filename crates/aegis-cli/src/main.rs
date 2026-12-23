@@ -1,9 +1,16 @@
 use aegis_core::crypto::{MultiHasher, RawBitstreamImager};
+use aegis_core::diagnostics::{run_standalone_diagnostics, DoctorReport, DoctorStatus};
 use aegis_core::domain::CommandInspectionRequest;
 use aegis_core::{AegisForensicEngine, CommandProtocol};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum DoctorOutputFormat {
+    Json,
+    Text,
+}
 
 #[derive(Parser)]
 #[command(
@@ -22,6 +29,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run read-only self-diagnostics across HAL, storage, policy, audit, OS layer, daemon, and reporting
+    Doctor {
+        /// Output format (json or text)
+        #[arg(long, value_enum, conflicts_with_all = ["json", "text"])]
+        format: Option<DoctorOutputFormat>,
+        /// Shorthand for --format json
+        #[arg(long, conflicts_with_all = ["format", "text"])]
+        json: bool,
+        /// Shorthand for --format text
+        #[arg(long, conflicts_with_all = ["format", "json"])]
+        text: bool,
+        /// Exit with code 2 when overall status is WARN
+        #[arg(long)]
+        strict: bool,
+    },
     /// Show forensic write-blocker status and hash-chain integrity
     Status,
     /// Scan physical OS and virtual forensic storage devices
@@ -97,13 +119,81 @@ fn parse_u8_hex_or_dec(s: &str) -> Result<u8, String> {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
+fn doctor_exit_code(status: DoctorStatus, strict: bool) -> ExitCode {
+    match status {
+        DoctorStatus::Pass => ExitCode::SUCCESS,
+        DoctorStatus::Warn => {
+            if strict {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        DoctorStatus::Fail => ExitCode::from(1),
+    }
+}
+
+fn format_doctor_text(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Aegis Forensic Write Blocker Doctor v{} ({}/{})\n",
+        report.version, report.platform, report.arch
+    ));
+    out.push_str(&format!(
+        "Report ID: {} | Generated: {}\n",
+        report.report_id, report.generated_at.local
+    ));
+    out.push_str(&format!(
+        "Overall: {:?} (total={}, pass={}, warn={}, fail={})\n\n",
+        report.overall_status,
+        report.summary.total,
+        report.summary.passed,
+        report.summary.warnings,
+        report.summary.failed
+    ));
+    for chk in &report.checks {
+        let tag = match chk.status {
+            DoctorStatus::Pass => "PASS",
+            DoctorStatus::Warn => "WARN",
+            DoctorStatus::Fail => "FAIL",
+        };
+        out.push_str(&format!(
+            "[{}] {} ({}): {}\n",
+            tag, chk.id, chk.category, chk.message_en
+        ));
+        if let Some(ref rem) = chk.remediation_en {
+            out.push_str(&format!("       Remediation: {}\n", rem));
+        }
+    }
+    out
+}
+
+fn run(cli: Cli) -> Result<ExitCode, String> {
     let data_dir = cli
         .data_dir
         .unwrap_or_else(|| std::env::temp_dir().join("aegis-forensic-wb"));
+
+    if let Commands::Doctor {
+        format,
+        json,
+        text: _,
+        strict,
+    } = cli.command
+    {
+        let report = run_standalone_diagnostics(&data_dir);
+        let use_json = json || matches!(format, Some(DoctorOutputFormat::Json));
+        if use_json {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        } else {
+            print!("{}", format_doctor_text(&report));
+        }
+        return Ok(doctor_exit_code(report.overall_status, strict));
+    }
+
     let engine = AegisForensicEngine::new(&data_dir).map_err(|e| e.to_string())?;
 
     match cli.command {
+        Commands::Doctor { .. } => unreachable!("handled prior to engine construction"),
         Commands::Status => {
             let status = engine.status().map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&status).unwrap());
@@ -221,13 +311,13 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{}", payload);
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("aegis-wb error: {}", e);
             ExitCode::FAILURE
@@ -238,6 +328,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn parses_hex_and_decimal_opcodes_safely() {
@@ -246,5 +337,75 @@ mod tests {
         assert_eq!(parse_u8_hex_or_dec("42").unwrap(), 42);
         assert!(parse_u8_hex_or_dec("0xZZ").is_err());
         assert!(parse_u8_hex_or_dec("256").is_err());
+    }
+
+    #[test]
+    fn doctor_cli_flags_and_conflicts_behave_correctly() {
+        let ok_json = Cli::try_parse_from(["aegis-wb", "doctor", "--format", "json"]);
+        assert!(ok_json.is_ok());
+        let ok_short_json = Cli::try_parse_from(["aegis-wb", "doctor", "--json", "--strict"]);
+        assert!(ok_short_json.is_ok());
+        let ok_short_text = Cli::try_parse_from(["aegis-wb", "doctor", "--text"]);
+        assert!(ok_short_text.is_ok());
+
+        // Conflicting format flags must be rejected
+        assert!(Cli::try_parse_from(["aegis-wb", "doctor", "--json", "--text"]).is_err());
+        assert!(Cli::try_parse_from(["aegis-wb", "doctor", "--json", "--format", "text"]).is_err());
+        assert!(Cli::try_parse_from(["aegis-wb", "doctor", "--text", "--format", "json"]).is_err());
+    }
+
+    #[test]
+    fn doctor_exit_codes_follow_spec() {
+        assert_eq!(
+            doctor_exit_code(DoctorStatus::Pass, false),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            doctor_exit_code(DoctorStatus::Pass, true),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            doctor_exit_code(DoctorStatus::Warn, false),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            doctor_exit_code(DoctorStatus::Warn, true),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            doctor_exit_code(DoctorStatus::Fail, false),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            doctor_exit_code(DoctorStatus::Fail, true),
+            ExitCode::from(1)
+        );
+    }
+
+    #[test]
+    fn doctor_command_runs_on_valid_and_unwritable_data_dir() {
+        let dir = tempdir().unwrap();
+        let cli_ok = Cli::try_parse_from([
+            "aegis-wb",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "doctor",
+            "--format",
+            "json",
+        ])
+        .unwrap();
+        assert_eq!(run(cli_ok).unwrap(), ExitCode::SUCCESS);
+
+        let blocking_file = dir.path().join("blocked");
+        std::fs::write(&blocking_file, b"file").unwrap();
+        let cli_fail = Cli::try_parse_from([
+            "aegis-wb",
+            "--data-dir",
+            blocking_file.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(run(cli_fail).unwrap(), ExitCode::from(1));
     }
 }

@@ -1,6 +1,6 @@
 [project]
 name = "aegis-forensics-reports"
-version = "0.1.0"
+version = "1.0.0"
 description = "Court-ready PDF/DOCX forensic report generators & NIST CFTT E2E harness for Aegis Forensic Write Blocker"
 requires-python = ">=3.11"
 license = { text = "MIT OR Apache-2.0" }
@@ -17,6 +17,7 @@ dev = [
 
 [project.scripts]
 aegis-report = "aegis_forensics_reports.cli:main"
+aegis-doc = "aegis_forensics_reports.doc_builder:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -1,47 +1,517 @@
-name: Release Artifacts
+name: Release Multi-OS Installers & QA
 
 on:
   push:
     tags:
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag to build and publish (e.g. v1.0.0)"
+        required: false
+        default: "v1.0.0"
 
 permissions:
   contents: write
 
+env:
+  PRODUCT_SLUG: Aegis-Forensic-Write-Blocker
+
 jobs:
-  release-cli:
-    name: Build Release Binaries (${{ matrix.os }})
+  windows-x64:
+    name: Build & QA Windows x64 (NSIS + MSI + CLI)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Stage x64 sidecars (aegis-wb, aegis-daemon)
+        shell: pwsh
+        run: ./scripts/stage-sidecars.ps1 -Target x86_64-pc-windows-msvc
+
+      - name: Build Tauri x64 NSIS & MSI installers
+        working-directory: desktop
+        run: npx tauri build --target x86_64-pc-windows-msvc --bundles nsis,msi --config src-tauri/tauri.bundle.conf.json
+
+      - name: Package normalized assets & run Windows x64 silent NSIS QA
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rawTag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag_name }}" }
+          if ([string]::IsNullOrWhiteSpace($rawTag)) { $rawTag = "v1.0.0" }
+          $ver = $rawTag.TrimStart("v")
+
+          New-Item -ItemType Directory -Force -Path release-assets, qa-logs | Out-Null
+          $logPath = (Resolve-Path "qa-logs").Path + "\qa-windows-x64.log"
+          Start-Transcript -Path $logPath -Force
+
+          function Assert-PeMachine {
+            param([string]$FilePath, [uint16]$ExpectedMachine)
+            $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $sig = [System.Text.Encoding]::ASCII.GetString($bytes, $peOffset, 4)
+            if ($sig -ne "PE`0`0") { throw "Invalid PE signature in $FilePath" }
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            $hex = ("0x{0:X4}" -f $machine)
+            $expHex = ("0x{0:X4}" -f $ExpectedMachine)
+            Write-Host "[PE CHECK] $FilePath -> Machine=$hex (expected $expHex)"
+            if ($machine -ne $ExpectedMachine) {
+              throw "PE Machine mismatch for ${FilePath}: got $hex, expected $expHex"
+            }
+          }
+
+          $relDir = "target\x86_64-pc-windows-msvc\release"
+          Assert-PeMachine "$relDir\aegis-desktop.exe" 0x8664
+          Assert-PeMachine "$relDir\aegis-wb.exe" 0x8664
+          Assert-PeMachine "$relDir\aegis-daemon.exe" 0x8664
+
+          Copy-Item "$relDir\aegis-wb.exe" "release-assets\aegis-wb-windows-x86_64.exe" -Force
+
+          $nsisFile = Get-ChildItem "$relDir\bundle\nsis\*.exe" | Select-Object -First 1
+          $msiFile = Get-ChildItem "$relDir\bundle\msi\*.msi" | Select-Object -First 1
+          if (-not $nsisFile) { throw "NSIS x64 installer not found" }
+          if (-not $msiFile) { throw "MSI x64 installer not found" }
+
+          $normNsis = "release-assets\$($env:PRODUCT_SLUG)-$ver-windows-x64-setup.exe"
+          $normMsi = "release-assets\$($env:PRODUCT_SLUG)-$ver-windows-x64.msi"
+          Copy-Item $nsisFile.FullName $normNsis -Force
+          Copy-Item $msiFile.FullName $normMsi -Force
+
+          Write-Host "[QA] Running silent NSIS install: $normNsis /S"
+          $proc = Start-Process -FilePath (Resolve-Path $normNsis).Path -ArgumentList "/S" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "NSIS silent install failed with exit code $($proc.ExitCode)" }
+
+          $installDir = Join-Path $env:LOCALAPPDATA "Aegis Forensic Write Blocker"
+          if (-not (Test-Path $installDir)) { throw "Expected install directory missing: $installDir" }
+          Get-ChildItem $installDir -Recurse | ForEach-Object { Write-Host "[INSTALLED] $($_.FullName)" }
+
+          $installedCli = Join-Path $installDir "aegis-wb.exe"
+          $installedDaemon = Join-Path $installDir "aegis-daemon.exe"
+          $uninstaller = Join-Path $installDir "uninstall.exe"
+          if (-not (Test-Path $installedCli)) { throw "Installed aegis-wb.exe missing" }
+          if (-not (Test-Path $installedDaemon)) { throw "Installed aegis-daemon.exe missing" }
+          if (-not (Test-Path $uninstaller)) { throw "Uninstaller missing" }
+
+          Get-ChildItem $installDir -Filter "*.exe" | Where-Object { $_.Name -ne "uninstall.exe" } | ForEach-Object {
+            Assert-PeMachine $_.FullName 0x8664
+          }
+
+          $qaData = Join-Path $env:TEMP "aegis-qa-win-x64"
+          New-Item -ItemType Directory -Force -Path $qaData | Out-Null
+          $doctorJson = & $installedCli --data-dir $qaData doctor --format json
+          Write-Host "[QA DOCTOR JSON] $doctorJson"
+          $doctorObj = $doctorJson | ConvertFrom-Json
+          if ($doctorObj.summary.failed -ne 0) { throw "Doctor reported failed checks" }
+
+          Get-Process -Name "aegis-desktop", "aegis-daemon", "Aegis Forensic Write Blocker" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Write-Host "[QA] Running silent NSIS uninstall: $uninstaller /S"
+          $uproc = Start-Process -FilePath $uninstaller -ArgumentList "/S" -Wait -PassThru
+          if ($uproc.ExitCode -ne 0) { throw "NSIS silent uninstall failed with exit code $($uproc.ExitCode)" }
+
+          Stop-Transcript
+
+      - name: Upload Windows x64 release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-windows-x64
+          path: release-assets/
+
+      - name: Upload Windows x64 QA log
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-log-windows-x64
+          path: qa-logs/qa-windows-x64.log
+
+  windows-arm64:
+    name: Build & QA Windows ARM64 (NSIS + CLI)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (aarch64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Setup MSVC ARM64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Stage ARM64 sidecars (aegis-wb, aegis-daemon)
+        shell: pwsh
+        run: ./scripts/stage-sidecars.ps1 -Target aarch64-pc-windows-msvc
+
+      - name: Build Tauri ARM64 NSIS installer
+        working-directory: desktop
+        run: npx tauri build --target aarch64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.bundle.conf.json
+
+      - name: Package normalized assets & verify ARM64 PE 0xAA64 headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rawTag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.tag_name }}" }
+          if ([string]::IsNullOrWhiteSpace($rawTag)) { $rawTag = "v1.0.0" }
+          $ver = $rawTag.TrimStart("v")
+
+          New-Item -ItemType Directory -Force -Path release-assets, qa-logs | Out-Null
+          $logPath = (Resolve-Path "qa-logs").Path + "\qa-windows-arm64.log"
+          Start-Transcript -Path $logPath -Force
+
+          function Assert-PeMachine {
+            param([string]$FilePath, [uint16]$ExpectedMachine)
+            $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $sig = [System.Text.Encoding]::ASCII.GetString($bytes, $peOffset, 4)
+            if ($sig -ne "PE`0`0") { throw "Invalid PE signature in $FilePath" }
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            $hex = ("0x{0:X4}" -f $machine)
+            $expHex = ("0x{0:X4}" -f $ExpectedMachine)
+            Write-Host "[PE CHECK] $FilePath -> Machine=$hex (expected $expHex)"
+            if ($machine -ne $ExpectedMachine) {
+              throw "PE Machine mismatch for ${FilePath}: got $hex, expected $expHex"
+            }
+          }
+
+          $relDir = "target\aarch64-pc-windows-msvc\release"
+          Assert-PeMachine "$relDir\aegis-desktop.exe" 0xAA64
+          Assert-PeMachine "$relDir\aegis-wb.exe" 0xAA64
+          Assert-PeMachine "$relDir\aegis-daemon.exe" 0xAA64
+
+          Copy-Item "$relDir\aegis-wb.exe" "release-assets\aegis-wb-windows-aarch64.exe" -Force
+
+          $nsisFile = Get-ChildItem "$relDir\bundle\nsis\*.exe" | Select-Object -First 1
+          if (-not $nsisFile) { throw "NSIS ARM64 installer not found" }
+
+          $normNsis = "release-assets\$($env:PRODUCT_SLUG)-$ver-windows-arm64-setup.exe"
+          Copy-Item $nsisFile.FullName $normNsis -Force
+
+          $extractDir = Join-Path $env:TEMP "aegis-arm64-nsis-extract"
+          if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+
+          & 7z x $normNsis "-o$extractDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction of ARM64 NSIS payload failed" }
+
+          $extractedBins = Get-ChildItem $extractDir -Recurse -Filter "*.exe" | Where-Object {
+            $_.Name -in @("aegis-desktop.exe", "Aegis Forensic Write Blocker.exe", "aegis-wb.exe", "aegis-daemon.exe")
+          }
+          $names = $extractedBins | ForEach-Object { $_.Name }
+          if (($names -notcontains "aegis-wb.exe") -or ($names -notcontains "aegis-daemon.exe") -or (-not (($names -contains "aegis-desktop.exe") -or ($names -contains "Aegis Forensic Write Blocker.exe")))) {
+            throw "Expected desktop + aegis-wb.exe + aegis-daemon.exe inside ARM64 NSIS payload; found: $($names -join ', ')"
+          }
+          foreach ($bin in $extractedBins) {
+            Assert-PeMachine $bin.FullName 0xAA64
+          }
+
+          Stop-Transcript
+
+      - name: Upload Windows ARM64 release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-windows-arm64
+          path: release-assets/
+
+      - name: Upload Windows ARM64 QA log
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-log-windows-arm64
+          path: qa-logs/qa-windows-arm64.log
+
+  macos-intel:
+    name: Build & QA macOS Intel (x86_64 DMG + APP + CLI)
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (x86_64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Stage macOS x86_64 sidecars (aegis-wb, aegis-daemon)
+        run: bash scripts/stage-sidecars.sh x86_64-apple-darwin
+
+      - name: Build Tauri macOS Intel .app bundle (skipping bundle_dmg.sh)
+        working-directory: desktop
+        run: npx tauri build --target x86_64-apple-darwin --bundles app --config src-tauri/tauri.bundle.conf.json
+
+      - name: Ad-hoc sign, package DMG + .app.tar.gz, and run macOS Intel QA
+        run: |
+          set -euo pipefail
+          RAW_TAG="${{ github.ref_name }}"
+          if [[ "${{ github.ref_type }}" != "tag" ]]; then
+            RAW_TAG="${{ inputs.tag_name }}"
+          fi
+          RAW_TAG="${RAW_TAG:-v1.0.0}"
+          VER="${RAW_TAG#v}"
+
+          mkdir -p release-assets qa-logs
+          LOG_FILE="qa-logs/qa-macos-intel.log"
+          exec > >(tee -a "$LOG_FILE") 2>&1
+
+          APP_PATH="$(find target/x86_64-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -n 1)"
+          if [[ -z "$APP_PATH" || ! -d "$APP_PATH" ]]; then
+            echo "ERROR: .app bundle not found" >&2
+            exit 1
+          fi
+
+          echo "[SIGN] Ad-hoc signing $APP_PATH..."
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+          echo "[LIPO] Checking Mach-O architectures..."
+          lipo -archs "$APP_PATH/Contents/MacOS/aegis-wb"
+          lipo -archs "$APP_PATH/Contents/MacOS/aegis-daemon"
+
+          DMG_OUT="release-assets/${PRODUCT_SLUG}-${VER}-macos-x64.dmg"
+          TAR_OUT="release-assets/${PRODUCT_SLUG}-${VER}-macos-x64.app.tar.gz"
+          CLI_OUT="release-assets/aegis-wb-macos-x86_64"
+
+          hdiutil create -volname "Aegis Forensic Write Blocker" -srcfolder "$APP_PATH" -ov -format UDZO "$DMG_OUT"
+          tar -C "$(dirname "$APP_PATH")" -czf "$TAR_OUT" "$(basename "$APP_PATH")"
+          cp target/x86_64-apple-darwin/release/aegis-wb "$CLI_OUT"
+          chmod +x "$CLI_OUT"
+
+          MOUNT_DIR="/tmp/aegis-qa-mnt-intel"
+          mkdir -p "$MOUNT_DIR"
+          hdiutil attach "$DMG_OUT" -mountpoint "$MOUNT_DIR" -nobrowse -readonly
+          MOUNTED_APP="$(find "$MOUNT_DIR" -maxdepth 1 -name '*.app' | head -n 1)"
+          test -x "$MOUNTED_APP/Contents/MacOS/aegis-wb"
+          test -x "$MOUNTED_APP/Contents/MacOS/aegis-daemon"
+
+          QA_DATA="/tmp/aegis-qa-macos-intel"
+          mkdir -p "$QA_DATA"
+          "$MOUNTED_APP/Contents/MacOS/aegis-wb" --data-dir "$QA_DATA" doctor --format json
+          "$MOUNTED_APP/Contents/MacOS/aegis-wb" --data-dir "$QA_DATA" validate-daubert --out "$QA_DATA/daubert.json"
+          hdiutil detach "$MOUNT_DIR"
+
+      - name: Upload macOS Intel release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-macos-intel
+          path: release-assets/
+
+      - name: Upload macOS Intel QA log
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-log-macos-intel
+          path: qa-logs/qa-macos-intel.log
+
+  linux-deb:
+    name: Build & QA Linux .deb (${{ matrix.arch }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            asset: aegis-wb-linux-x86_64
-          - os: macos-latest
-            asset: aegis-wb-macos-arm64
-          - os: windows-latest
-            asset: aegis-wb-windows-x86_64.exe
-
+            arch: amd64
+            cli_arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            cli_arch: aarch64
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Build release CLI & Daemon
-        run: cargo build --release -p aegis-cli -p aegis-daemon
-
-      - name: Package release artifact
-        shell: bash
+      - name: Install Linux Tauri, udev & dpkg dependencies
         run: |
-          mkdir -p dist
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            cp target/release/aegis-wb.exe dist/${{ matrix.asset }}
-          else
-            cp target/release/aegis-wb dist/${{ matrix.asset }}
-          fi
-          sha256sum dist/${{ matrix.asset }} > dist/${{ matrix.asset }}.sha256
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libudev-dev \
+            pkg-config \
+            cmake \
+            dpkg \
+            file
 
-      - name: Upload Release Asset
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Stage Linux sidecars (aegis-wb, aegis-daemon)
+        run: bash scripts/stage-sidecars.sh
+
+      - name: Build Tauri Linux .deb package
+        working-directory: desktop
+        run: npx tauri build --bundles deb --config src-tauri/tauri.bundle.conf.json
+
+      - name: Package normalized assets & run dpkg -i / doctor / dpkg -r QA
+        run: |
+          set -euo pipefail
+          RAW_TAG="${{ github.ref_name }}"
+          if [[ "${{ github.ref_type }}" != "tag" ]]; then
+            RAW_TAG="${{ inputs.tag_name }}"
+          fi
+          RAW_TAG="${RAW_TAG:-v1.0.0}"
+          VER="${RAW_TAG#v}"
+
+          mkdir -p release-assets qa-logs
+          LOG_FILE="qa-logs/qa-linux-${{ matrix.arch }}.log"
+          exec > >(tee -a "$LOG_FILE") 2>&1
+
+          DEB_SRC="$(find target/release/bundle/deb -maxdepth 1 -name '*.deb' | head -n 1)"
+          if [[ -z "$DEB_SRC" || ! -f "$DEB_SRC" ]]; then
+            echo "ERROR: .deb package not found" >&2
+            exit 1
+          fi
+
+          DEB_FILE="release-assets/${PRODUCT_SLUG}-${VER}-linux-${{ matrix.arch }}.deb"
+          CLI_OUT="release-assets/aegis-wb-linux-${{ matrix.cli_arch }}"
+          cp "$DEB_SRC" "$DEB_FILE"
+          cp target/release/aegis-wb "$CLI_OUT"
+          chmod +x "$CLI_OUT"
+
+          echo "[DPKG INFO]"
+          dpkg-deb -I "$DEB_FILE"
+          dpkg-deb -c "$DEB_FILE"
+
+          echo "[QA] Installing $DEB_FILE via dpkg -i..."
+          sudo dpkg -i "$DEB_FILE"
+          PKG_NAME="$(dpkg-deb -f "$DEB_FILE" Package)"
+          echo "[QA] Installed package name: $PKG_NAME"
+
+          test -x /usr/bin/aegis-wb
+          test -x /usr/bin/aegis-daemon
+          test -f /etc/udev/rules.d/99-aegis-forensic-wb.rules
+          test -f /lib/systemd/system/aegis-wb-daemon.service
+          file /usr/bin/aegis-wb /usr/bin/aegis-daemon
+
+          QA_DATA="/tmp/aegis-qa-deb-${{ matrix.arch }}"
+          mkdir -p "$QA_DATA"
+          /usr/bin/aegis-wb --data-dir "$QA_DATA" doctor --format json
+          /usr/bin/aegis-wb --data-dir "$QA_DATA" validate-daubert --out "$QA_DATA/daubert.json"
+
+          echo "[QA] Removing $PKG_NAME via dpkg -r..."
+          sudo dpkg -r "$PKG_NAME"
+          test ! -e /usr/bin/aegis-wb
+          test ! -e /usr/bin/aegis-daemon
+
+      - name: Upload Linux ${{ matrix.arch }} release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-linux-${{ matrix.arch }}
+          path: release-assets/
+
+      - name: Upload Linux ${{ matrix.arch }} QA log
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-log-linux-${{ matrix.arch }}
+          path: qa-logs/qa-linux-${{ matrix.arch }}.log
+
+  source-bundle:
+    name: Build Source Tarball & Installer Script
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create source tarball & stage install-from-source.sh
+        run: |
+          set -euo pipefail
+          RAW_TAG="${{ github.ref_name }}"
+          if [[ "${{ github.ref_type }}" != "tag" ]]; then
+            RAW_TAG="${{ inputs.tag_name }}"
+          fi
+          RAW_TAG="${RAW_TAG:-v1.0.0}"
+          VER="${RAW_TAG#v}"
+
+          mkdir -p release-assets
+          git archive --format=tar.gz --prefix="aegis-forensic-wb-${VER}/" -o "release-assets/aegis-forensic-wb-${VER}-source.tar.gz" HEAD
+          cp scripts/install-from-source.sh release-assets/install-from-source.sh
+          chmod +x release-assets/install-from-source.sh
+
+      - name: Upload source bundle assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-source-bundle
+          path: release-assets/
+
+  publish-release:
+    name: Publish Atomic GitHub Release
+    runs-on: ubuntu-latest
+    needs: [windows-x64, windows-arm64, macos-intel, linux-deb, source-bundle]
+    steps:
+      - name: Download all release asset artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: downloaded-assets
+
+      - name: Flatten release assets & compute SHA256
+        run: |
+          set -euo pipefail
+          mkdir -p publish-assets
+          find downloaded-assets -type f -exec cp {} publish-assets/ \;
+          ls -lh publish-assets/
+          (cd publish-assets && sha256sum * > SHA256SUMS.ci.txt)
+          cat publish-assets/SHA256SUMS.ci.txt
+
+      - name: Resolve release tag
+        id: rel_tag
+        run: |
+          RAW_TAG="${{ github.ref_name }}"
+          if [[ "${{ github.ref_type }}" != "tag" ]]; then
+            RAW_TAG="${{ inputs.tag_name }}"
+          fi
+          echo "tag=${RAW_TAG:-v1.0.0}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload all assets to GitHub Release atomically
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          tag_name: ${{ steps.rel_tag.outputs.tag }}
+          fail_on_unmatched_files: true
+          files: publish-assets/*

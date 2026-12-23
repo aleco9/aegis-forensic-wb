@@ -79,6 +79,15 @@ jobs:
           uv run ruff check .
           uv run pytest -v
 
+      - name: Run Self-Diagnostics (aegis-wb doctor --format json)
+        shell: bash
+        run: |
+          mkdir -p artifacts/data artifacts/reports
+          BIN="./target/release/aegis-wb"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then BIN="./target/release/aegis-wb.exe"; fi
+          "$BIN" --data-dir artifacts/data doctor --format json > artifacts/reports/doctor_report.json
+          uv --directory python-forensics run python -c 'import json, pathlib; d=json.loads(pathlib.Path("../artifacts/reports/doctor_report.json").read_text()); assert d["summary"]["failed"] == 0, d; assert d["overall_status"] in ("PASS", "WARN"), d; print("Doctor summary:", d["summary"])'
+
       - name: Generate Court-Ready Daubert & Audit Artifacts + SBOM
         shell: bash
         run: |

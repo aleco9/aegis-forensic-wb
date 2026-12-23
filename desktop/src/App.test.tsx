@@ -14,6 +14,11 @@ describe("Aegis Forensic Write Blocker Console", () => {
     await waitFor(() => {
       expect(screen.getByText(/Aegis Virtual USB Witness Media/i)).toBeInTheDocument();
       expect(screen.getByText(/Todos los Medios Externos Protegidos \(3\/3\)/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(/Todo dispositivo que conectes a esta computadora quedará bloqueado/i)
+      ).toBeInTheDocument();
+      expect(screen.getByText(/disco C:\\ o D:\\ según corresponda/i)).toBeInTheDocument();
+      expect(screen.getByText("Disco del Sistema (Excepción)")).toBeInTheDocument();
     });
   });
 

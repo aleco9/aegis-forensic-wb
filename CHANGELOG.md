@@ -4,6 +4,12 @@ All notable changes to **Aegis Forensic Write Blocker (`aegis-forensic-wb`)** ar
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-23
+
+### Improved
+- **Intuitive Auto-Block Protection Banner with System Disk (`C:\` / `D:\`) Exception (`desktop/src/App.tsx`, `desktop/src/i18n/translations.ts`)**: Added a prominent plain-language banner clearly informing the user that every newly connected device (USB, SATA, NVMe) will be automatically write-blocked, explicitly noting the exception for the host Windows system disk (`C:\` or `D:\` as detected), switching to a high-visibility warning if Auto-Block is disabled.
+- **At-a-Glance 3-Card Storage Status Strip (`desktop/src/App.tsx`)**: Added an intuitive summary strip (System Drive Exception / Protected Read-Only / Authorized Destinations RW) for immediate comprehension of system state.
+
 ## [1.0.1] - 2026-12-23
 
 ### Fixed & Improved

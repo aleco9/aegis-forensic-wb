@@ -140,10 +140,21 @@ export default function App() {
   );
 
   const externalDevices = devices.filter((d) => d.state !== "TRUSTED_SYSTEM");
+  const systemDevices = devices.filter((d) => d.state === "TRUSTED_SYSTEM");
   const protectedExternalCount = externalDevices.filter((d) => d.state === "WRITE_BLOCKED").length;
   const unlockedExternalCount = externalDevices.filter(
     (d) => d.state === "AUTHORIZED_DESTINATION"
   ).length;
+  const autoBlockEnabled = status?.auto_block_new_devices ?? true;
+
+  const detectedSystemMounts = systemDevices
+    .map((d) => d.mount_point?.trim())
+    .filter((m): m is string => Boolean(m && m.length > 0));
+  const systemDiskLabel =
+    detectedSystemMounts.length > 0
+      ? `${detectedSystemMounts.join(", ")} (${t.systemDiskFallbackEs})`
+      : t.systemDiskFallbackEs;
+  const autoBlockBannerBody = t.autoBlockBannerActiveBody.replace("{systemDisk}", systemDiskLabel);
 
   const expectedAuthToken = authDevice ? `AUTHORIZE-RW-${authDevice.device_id}` : "";
   const isReasonValid = authReason.trim().length >= 8;
@@ -358,13 +369,40 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="max-w-7xl w-full mx-auto px-6 py-5 flex-1 space-y-5">
+      <main className="max-w-7xl w-full mx-auto px-6 py-5 flex-1 space-y-4">
+        {/* Primary User-Friendly Protection Policy Banner (with System Disk C:/D: Exception) */}
+        <div
+          className={`rounded-xl border p-4 flex items-start gap-3.5 ${
+            autoBlockEnabled
+              ? "border-emerald-500/50 bg-emerald-950/35"
+              : "border-red-500/60 bg-red-950/40"
+          }`}
+        >
+          {autoBlockEnabled ? (
+            <ShieldCheck className="w-6 h-6 text-emerald-400 shrink-0 mt-0.5" />
+          ) : (
+            <ShieldAlert className="w-6 h-6 text-red-400 shrink-0 mt-0.5 animate-pulse" />
+          )}
+          <div className="space-y-1">
+            <p
+              className={`text-sm font-bold ${
+                autoBlockEnabled ? "text-emerald-300" : "text-red-300"
+              }`}
+            >
+              {autoBlockEnabled ? t.autoBlockBannerActiveTitle : t.autoBlockBannerInactiveTitle}
+            </p>
+            <p className="text-xs leading-relaxed text-slate-200">
+              {autoBlockEnabled ? autoBlockBannerBody : t.autoBlockBannerInactiveBody}
+            </p>
+          </div>
+        </div>
+
         {/* Mandatory SSD Garbage Collection & HPA/DCO Legal Alert */}
-        <div className="rounded-lg border border-amber-500/40 bg-amber-950/25 p-3.5 flex items-start gap-3">
-          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+        <div className="rounded-lg border border-amber-500/35 bg-amber-950/20 px-3.5 py-2.5 flex items-start gap-3">
+          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
           <div className="text-xs leading-relaxed">
-            <p className="font-bold text-amber-300">{t.ssdGcAlertTitle}</p>
-            <p className="text-amber-100/85 mt-0.5">{t.ssdGcAlertBody}</p>
+            <span className="font-bold text-amber-300">{t.ssdGcAlertTitle}: </span>
+            <span className="text-amber-100/85">{t.ssdGcAlertBody}</span>
           </div>
         </div>
 
@@ -418,6 +456,53 @@ export default function App() {
         {/* TAB 1: Storage Topology Grid */}
         {activeTab === "topology" && (
           <section className="space-y-4">
+            {/* Intuitive 3-Card Quick-Glance Status Summary */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="rounded-lg border border-sky-500/40 bg-sky-950/25 px-4 py-3 flex items-center justify-between">
+                <div>
+                  <div className="text-xs font-bold text-sky-300">{t.summarySystemTitle}</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">{t.summarySystemDesc}</div>
+                </div>
+                <span className="text-2xl font-extrabold font-mono text-sky-300">
+                  {systemDevices.length}
+                </span>
+              </div>
+              <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/25 px-4 py-3 flex items-center justify-between">
+                <div>
+                  <div className="text-xs font-bold text-emerald-300">{t.summaryProtectedTitle}</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">{t.summaryProtectedDesc}</div>
+                </div>
+                <span className="text-2xl font-extrabold font-mono text-emerald-300">
+                  {protectedExternalCount}
+                </span>
+              </div>
+              <div
+                className={`rounded-lg border px-4 py-3 flex items-center justify-between ${
+                  unlockedExternalCount > 0
+                    ? "border-red-500/70 bg-red-950/35"
+                    : "border-slate-800 bg-slate-900/60"
+                }`}
+              >
+                <div>
+                  <div
+                    className={`text-xs font-bold ${
+                      unlockedExternalCount > 0 ? "text-red-300" : "text-slate-300"
+                    }`}
+                  >
+                    {t.summaryUnlockedTitle}
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">{t.summaryUnlockedDesc}</div>
+                </div>
+                <span
+                  className={`text-2xl font-extrabold font-mono ${
+                    unlockedExternalCount > 0 ? "text-red-300" : "text-slate-400"
+                  }`}
+                >
+                  {unlockedExternalCount}
+                </span>
+              </div>
+            </div>
+
             <div className="rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 flex items-center gap-2.5 text-xs text-slate-300">
               <Info className="w-4 h-4 text-sky-400 shrink-0" />
               <span>{t.topologyHint}</span>

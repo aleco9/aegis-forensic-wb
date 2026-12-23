@@ -11,8 +11,23 @@ export const TRANSLATIONS = {
     emergencyRelockActive: "Re-Bloquear Destinos Activos",
     relockSuccessNotice: "Todos los medios externos han sido re-bloqueados en modo Solo Lectura.",
     hotPlugNoticePrefix: "Nuevo dispositivo detectado y protegido automáticamente",
+    autoBlockBannerActiveTitle:
+      "Protección Automática Activa — Todo dispositivo que conectes a esta computadora quedará bloqueado",
+    autoBlockBannerActiveBody:
+      "Cualquier memoria USB, disco SATA o NVMe que conectes quedará automáticamente en Solo Lectura para impedir cualquier modificación accidental, con la excepción del disco de sistema de Windows ({systemDisk}), que continúa funcionando normalmente.",
+    autoBlockBannerInactiveTitle:
+      "Atención: Auto-Bloqueo Desactivado — Los nuevos dispositivos NO se bloquearán automáticamente",
+    autoBlockBannerInactiveBody:
+      "Los discos USB, SATA o NVMe que conectes ahora podrían ser modificados por el sistema operativo. Activa «Auto-Bloquear Nuevos Dispositivos» antes de conectar evidencia.",
+    systemDiskFallbackEs: "disco C:\\ o D:\\ según corresponda",
+    summarySystemTitle: "Disco del Sistema (Excepción)",
+    summarySystemDesc: "Opera normalmente (sin bloqueo)",
+    summaryProtectedTitle: "Protegidos (Solo Lectura)",
+    summaryProtectedDesc: "Bloqueados contra escritura",
+    summaryUnlockedTitle: "Destinos Habilitados (L/E)",
+    summaryUnlockedDesc: "Con permiso temporal de escritura",
     topologyHint:
-      "Por seguridad forense (ISO/IEC 27037), todo medio externo se protege automáticamente al conectarse. Para guardar una imagen en un disco destino específico, haga clic en «Autorizar Destino (L/E)» en esa unidad.",
+      "¿Necesitas guardar archivos o una imagen forense en un disco externo específico? Haz clic en «Autorizar Destino (L/E)» en la tarjeta de ese dispositivo.",
     hashChainIntact: "Cadena SHA-256 Íntegra",
     hashChainBroken: "ALERTA: Cadena Comprometida",
     examinerBtn: "Perito / Expediente",
@@ -79,8 +94,23 @@ export const TRANSLATIONS = {
     emergencyRelockActive: "Re-Lock Active Destinations",
     relockSuccessNotice: "All external media have been re-locked to Read-Only mode.",
     hotPlugNoticePrefix: "New device detected and automatically write-blocked",
+    autoBlockBannerActiveTitle:
+      "Automatic Protection Active — Every device you connect to this computer will be write-blocked",
+    autoBlockBannerActiveBody:
+      "Any USB drive, SATA disk, or NVMe drive you plug in will automatically stay in Read-Only mode to prevent accidental changes, with the exception of your system drive ({systemDisk}), which continues operating normally.",
+    autoBlockBannerInactiveTitle:
+      "Warning: Auto-Block Disabled — Newly connected devices will NOT be blocked automatically",
+    autoBlockBannerInactiveBody:
+      "USB, SATA, or NVMe drives connected now could be modified by the operating system. Enable 'Auto-Block New Devices' before connecting evidence media.",
+    systemDiskFallbackEs: "Windows C:\\ or D:\\ drive as applicable",
+    summarySystemTitle: "System Drive (Exception)",
+    summarySystemDesc: "Operates normally (unblocked)",
+    summaryProtectedTitle: "Protected (Read-Only)",
+    summaryProtectedDesc: "Write-blocked safely",
+    summaryUnlockedTitle: "Authorized Destinations (RW)",
+    summaryUnlockedDesc: "Temporary write access granted",
     topologyHint:
-      "For forensic safety (ISO/IEC 27037), all external media are automatically write-blocked on connect. To write a forensic image to a specific destination drive, click 'Authorize Destination (RW)' on that drive's card.",
+      "Need to save files or a forensic image to a specific external drive? Click 'Authorize Destination (RW)' on that device's card.",
     hashChainIntact: "SHA-256 Chain Intact",
     hashChainBroken: "ALERT: Chain Compromised",
     examinerBtn: "Examiner / Case",

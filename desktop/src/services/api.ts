@@ -146,7 +146,7 @@ export const forensicsApi = {
     if (isTauriRuntime()) return tauriInvoke<EngineStatus>("get_status");
     return {
       platform: "web-preview",
-      version: "1.0.2",
+      version: "1.0.3",
       auto_block_new_devices: fallbackAutoBlock,
       audit_chain_valid: true,
       audit_entry_count: fallbackAudit.length,

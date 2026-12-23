@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(aegis_forensic_native VERSION 1.0.2 LANGUAGES C CXX)
+project(aegis_forensic_native VERSION 1.0.3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -39,6 +39,7 @@ elseif(WIN32)
         wbemuuid
         ole32
         oleaut32
+        advapi32
     )
 endif()
 

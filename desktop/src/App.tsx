@@ -142,9 +142,11 @@ export default function App() {
   const externalDevices = devices.filter((d) => d.state !== "TRUSTED_SYSTEM");
   const systemDevices = devices.filter((d) => d.state === "TRUSTED_SYSTEM");
   const protectedExternalCount = externalDevices.filter((d) => d.state === "WRITE_BLOCKED").length;
+  const unprotectedExternalCount = externalDevices.filter((d) => d.state === "UNPROTECTED").length;
   const unlockedExternalCount = externalDevices.filter(
     (d) => d.state === "AUTHORIZED_DESTINATION"
   ).length;
+  const needsLockCount = unlockedExternalCount + unprotectedExternalCount;
   const autoBlockEnabled = status?.auto_block_new_devices ?? true;
 
   const detectedSystemMounts = systemDevices
@@ -345,14 +347,14 @@ export default function App() {
             </button>
           </div>
 
-          {unlockedExternalCount > 0 ? (
+          {needsLockCount > 0 ? (
             <button
               type="button"
               onClick={handleEmergencyBlockAll}
               className="px-4 py-2 rounded-md bg-red-600 hover:bg-red-500 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-2 shadow-lg shadow-red-950/50 animate-pulse"
             >
               <ShieldAlert className="w-4 h-4" />
-              {t.emergencyRelockActive} ({unlockedExternalCount})
+              {t.emergencyRelockActive} ({needsLockCount})
             </button>
           ) : (
             <div
@@ -528,6 +530,7 @@ export default function App() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {filteredDevices.map((dev) => {
                 const isProtected = dev.state === "WRITE_BLOCKED";
+                const isUnprotected = dev.state === "UNPROTECTED";
                 const isRw = dev.state === "AUTHORIZED_DESTINATION";
                 const isSys = dev.state === "TRUSTED_SYSTEM";
 
@@ -535,7 +538,7 @@ export default function App() {
                   <div
                     key={dev.device_id}
                     className={`rounded-xl border p-4 bg-slate-900/80 space-y-3 ${
-                      isRw
+                      isRw || isUnprotected
                         ? "border-red-500/80 shadow-md shadow-red-950/40"
                         : isSys
                           ? "border-sky-500/50"
@@ -560,16 +563,20 @@ export default function App() {
                         className={`px-2.5 py-1 rounded text-[11px] font-bold tracking-wide shrink-0 ${
                           isProtected
                             ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/50"
-                            : isRw
-                              ? "bg-red-600/30 text-red-200 border border-red-500 animate-pulse"
-                              : "bg-sky-500/20 text-sky-300 border border-sky-500/50"
+                            : isUnprotected
+                              ? "bg-red-600/35 text-red-100 border border-red-500 animate-pulse"
+                              : isRw
+                                ? "bg-red-600/30 text-red-200 border border-red-500 animate-pulse"
+                                : "bg-sky-500/20 text-sky-300 border border-sky-500/50"
                         }`}
                       >
                         {isProtected
                           ? t.badgeProtected
-                          : isRw
-                            ? t.badgeAuthorizedRw
-                            : t.badgeTrustedSystem}
+                          : isUnprotected
+                            ? t.badgeUnprotected
+                            : isRw
+                              ? t.badgeAuthorizedRw
+                              : t.badgeTrustedSystem}
                       </span>
                     </div>
 
@@ -614,6 +621,12 @@ export default function App() {
                       </div>
                     </div>
 
+                    {dev.enforcement_error && (
+                      <div className="text-xs text-red-200 bg-red-950/60 border border-red-500/60 rounded px-2.5 py-1.5 font-medium">
+                        {dev.enforcement_error}
+                      </div>
+                    )}
+
                     {dev.last_authorization_reason && (
                       <div className="text-xs text-red-300 bg-red-950/40 border border-red-500/40 rounded px-2.5 py-1.5">
                         RW Reason: {dev.last_authorization_reason}
@@ -622,7 +635,7 @@ export default function App() {
 
                     {!isSys && (
                       <div className="flex flex-wrap gap-2 pt-1">
-                        {isRw ? (
+                        {isRw || isUnprotected ? (
                           <button
                             type="button"
                             onClick={() => handleBlockDevice(dev.device_id)}

@@ -33,6 +33,7 @@ fn main() {
             println!("cargo:rustc-link-lib=wbemuuid");
             println!("cargo:rustc-link-lib=ole32");
             println!("cargo:rustc-link-lib=oleaut32");
+            println!("cargo:rustc-link-lib=advapi32");
         }
         _ => {
             build.file(native_dir.join("linux/blockdev_hal.cpp"));

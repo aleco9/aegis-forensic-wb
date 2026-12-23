@@ -29,6 +29,7 @@ pub type AegisResult<T> = Result<T, AegisError>;
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DeviceProtectionState {
     WriteBlocked,
+    Unprotected,
     AuthorizedDestination,
     TrustedSystem,
     Quarantined,
@@ -56,6 +57,8 @@ pub struct StorageDevice {
     pub mount_point: String,
     pub is_virtual: bool,
     pub last_authorization_reason: Option<String>,
+    #[serde(default)]
+    pub enforcement_error: Option<String>,
     pub blocked_command_count: u64,
 }
 

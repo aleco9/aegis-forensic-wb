@@ -17,6 +17,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -56,16 +57,71 @@ bool is_generic_vendor(const std::string& v) {
            lv == "(unidades de disco estándar)" ||
            lv == "(unidades de disco estandar)" ||
            lv == "generic" ||
-           lv == "unknown";
+           lv == "unknown" ||
+           lv == "usb" ||
+           lv == "usb flash" ||
+           lv == "usb mass storage" ||
+           lv == "scsi" ||
+           lv == "sata" ||
+           lv == "ata" ||
+           lv == "nvme" ||
+           lv == "flash";
 }
 
 std::string infer_brand_from_model(const std::string& model) {
     std::string trimmed = trim_ascii(model);
     if (trimmed.empty()) return "";
+    std::string lm = to_lower_ascii(trimmed);
+
+    static const std::pair<const char*, const char*> KNOWN_BRANDS[] = {
+        {"sandisk", "SanDisk"},
+        {"kingston", "Kingston"},
+        {"samsung", "Samsung"},
+        {"western digital", "Western Digital"},
+        {"wd ", "Western Digital"},
+        {"wdc", "Western Digital"},
+        {"seagate", "Seagate"},
+        {"crucial", "Crucial"},
+        {"micron", "Micron"},
+        {"toshiba", "Toshiba"},
+        {"kioxia", "Kioxia"},
+        {"sony", "Sony"},
+        {"lexar", "Lexar"},
+        {"pny", "PNY"},
+        {"corsair", "Corsair"},
+        {"transcend", "Transcend"},
+        {"sabrent", "Sabrent"},
+        {"intel", "Intel"},
+        {"sk hynix", "SK hynix"},
+        {"hynix", "SK hynix"},
+        {"adata", "ADATA"},
+        {"verbatim", "Verbatim"},
+        {"patriot", "Patriot"},
+        {"silicon power", "Silicon Power"},
+        {"teamgroup", "TeamGroup"},
+        {"hp ", "HP"},
+        {"dell", "Dell"},
+        {"apple", "Apple"},
+        {"gigabyte", "Gigabyte"},
+        {"asus", "ASUS"},
+        {"msi", "MSI"},
+    };
+
+    for (const auto& kv : KNOWN_BRANDS) {
+        if (lm.find(kv.first) != std::string::npos) {
+            return kv.second;
+        }
+    }
+
+    // Strip leading "USB " if present before falling back to first token
+    if (starts_with_ci(trimmed, "usb ")) {
+        trimmed = trim_ascii(trimmed.substr(4));
+    }
     size_t space = trimmed.find(' ');
     std::string first = (space == std::string::npos) ? trimmed : trimmed.substr(0, space);
+    if (is_generic_vendor(first)) return "";
     std::string lf = to_lower_ascii(first);
-    if (lf == "storage" || lf == "usb" || lf == "generic" || lf == "disk" || lf == "windows") {
+    if (lf == "storage" || lf == "disk" || lf == "windows") {
         return "";
     }
     return first;
@@ -74,6 +130,12 @@ std::string infer_brand_from_model(const std::string& model) {
 std::string combine_vendor_and_model(const std::string& vendor, const std::string& product) {
     std::string v = trim_ascii(vendor);
     std::string p = trim_ascii(product);
+    if (starts_with_ci(p, "usb ")) {
+        std::string stripped = trim_ascii(p.substr(4));
+        if (!stripped.empty()) {
+            p = stripped;
+        }
+    }
     if (v.empty() || is_generic_vendor(v)) return p;
     if (p.empty()) return v;
     if (starts_with_ci(p, v)) return p;
@@ -134,6 +196,164 @@ DWORD get_system_disk_number() {
     return disk_num;
 }
 
+bool parse_physical_drive_index(const char* device_path, DWORD* out_idx) {
+    if (!device_path || !out_idx) return false;
+    const char* p = std::strstr(device_path, "PhysicalDrive");
+    if (!p) return false;
+    p += 13;
+    if (!std::isdigit(static_cast<unsigned char>(*p))) return false;
+    *out_idx = static_cast<DWORD>(std::strtoul(p, nullptr, 10));
+    return true;
+}
+
+struct LogicalVolumeInfo {
+    char letter = 0;
+    std::string label;
+    std::string fs_name;
+    bool is_read_only_volume = false;
+};
+
+// Maps each PhysicalDrive index to its logical drive letters, volume labels, filesystems, and RO flags
+std::map<DWORD, std::vector<LogicalVolumeInfo>> query_volumes_by_disk() {
+    std::map<DWORD, std::vector<LogicalVolumeInfo>> result;
+    DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; ++i) {
+        if ((mask & (1u << i)) == 0) continue;
+        char letter = static_cast<char>('A' + i);
+        char vol_path[16];
+        std::snprintf(vol_path, sizeof(vol_path), "\\\\.\\%c:", letter);
+        HANDLE h = CreateFileA(vol_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+
+        VOLUME_DISK_EXTENTS extents{};
+        DWORD bytes = 0;
+        if (DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, &extents, sizeof(extents), &bytes, nullptr)) {
+            if (extents.NumberOfDiskExtents > 0) {
+                DWORD disk_num = extents.Extents[0].DiskNumber;
+                LogicalVolumeInfo info;
+                info.letter = letter;
+
+                char root_path[8];
+                std::snprintf(root_path, sizeof(root_path), "%c:\\", letter);
+                char vol_name[MAX_PATH] = {0};
+                char fs_name[64] = {0};
+                DWORD fs_flags = 0;
+                if (GetVolumeInformationA(
+                        root_path,
+                        vol_name,
+                        sizeof(vol_name),
+                        nullptr,
+                        nullptr,
+                        &fs_flags,
+                        fs_name,
+                        sizeof(fs_name))) {
+                    info.label = trim_ascii(vol_name);
+                    info.fs_name = trim_ascii(fs_name);
+                    info.is_read_only_volume = (fs_flags & FILE_READ_ONLY_VOLUME) != 0;
+                }
+                result[disk_num].push_back(info);
+            }
+        }
+        CloseHandle(h);
+    }
+    return result;
+}
+
+std::string format_volumes_display(const std::vector<LogicalVolumeInfo>& vols) {
+    std::string out;
+    for (const auto& v : vols) {
+        if (!out.empty()) out.append(", ");
+        out.push_back(v.letter);
+        out.append(":\\");
+        if (!v.label.empty() || !v.fs_name.empty()) {
+            out.append(" [");
+            if (!v.label.empty()) {
+                out.append(v.label);
+                if (!v.fs_name.empty()) {
+                    out.append(" · ");
+                    out.append(v.fs_name);
+                }
+            } else {
+                out.append(v.fs_name);
+            }
+            out.append("]");
+        }
+    }
+    return out;
+}
+
+// Authoritative Windows kernel check: returns true ONLY if Windows actually enforces write protection
+bool query_handle_read_only(HANDLE h) {
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD bytes = 0;
+
+    // 1. Check DISK_ATTRIBUTE_READ_ONLY
+    GET_DISK_ATTRIBUTES attrs{};
+    if (DeviceIoControl(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, nullptr, 0, &attrs, sizeof(attrs), &bytes, nullptr)) {
+        if ((attrs.Attributes & DISK_ATTRIBUTE_READ_ONLY) != 0) {
+            return true;
+        }
+    }
+
+    // 2. Authoritative kernel writability probe (returns ERROR_WRITE_PROTECT if USBSTOR/PartMgr blocks writes)
+    if (!DeviceIoControl(h, IOCTL_DISK_IS_WRITABLE, nullptr, 0, nullptr, 0, &bytes, nullptr)) {
+        if (GetLastError() == ERROR_WRITE_PROTECT) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void set_usb_storage_policy_registry(bool enable_write_protect) {
+    HKEY hkey = nullptr;
+    DWORD disp = 0;
+    if (RegCreateKeyExA(
+            HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Control\\StorageDevicePolicies",
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            nullptr,
+            &hkey,
+            &disp) == ERROR_SUCCESS) {
+        DWORD val = enable_write_protect ? 1u : 0u;
+        RegSetValueExA(hkey, "WriteProtect", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+        RegCloseKey(hkey);
+    }
+}
+
+void refresh_mounted_volumes_for_disk(DWORD disk_num) {
+    auto vols_map = query_volumes_by_disk();
+    auto it = vols_map.find(disk_num);
+    if (it == vols_map.end()) return;
+
+    for (const auto& v : it->second) {
+        char vol_path[16];
+        std::snprintf(vol_path, sizeof(vol_path), "\\\\.\\%c:", v.letter);
+        HANDLE vh = CreateFileA(
+            vol_path,
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr
+        );
+        if (vh == INVALID_HANDLE_VALUE) continue;
+        DWORD bytes = 0;
+        // Lock + Dismount forces Windows Explorer / FAT32 / exFAT / NTFS to drop stale writable VPB cache
+        // and immediately re-mount the volume with the updated Read-Only / Read-Write disk attributes.
+        BOOL locked = DeviceIoControl(vh, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes, nullptr);
+        DeviceIoControl(vh, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytes, nullptr);
+        if (locked) {
+            DeviceIoControl(vh, FSCTL_UNLOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes, nullptr);
+        }
+        CloseHandle(vh);
+    }
+}
+
 struct WmiDiskInfo {
     uint64_t size_bytes = 0;
     uint32_t sector_size = 0;
@@ -143,7 +363,6 @@ struct WmiDiskInfo {
     std::string firmware_revision;
     std::string interface_type;
     std::string media_type;
-    std::string mount_points;
 };
 
 std::string get_wmi_bstr_prop(IWbemClassObject* obj, const wchar_t* name) {
@@ -181,37 +400,6 @@ uint64_t get_wmi_u64_prop(IWbemClassObject* obj, const wchar_t* name) {
     }
     VariantClear(&vt);
     return res;
-}
-
-// Queries mounted drive letters (e.g. "C:, D:") for each PhysicalDrive index without elevation
-std::map<DWORD, std::string> query_drive_letters_by_disk() {
-    std::map<DWORD, std::string> result;
-    DWORD mask = GetLogicalDrives();
-    for (int i = 0; i < 26; ++i) {
-        if ((mask & (1u << i)) == 0) continue;
-        char letter = static_cast<char>('A' + i);
-        char vol_path[16];
-        std::snprintf(vol_path, sizeof(vol_path), "\\\\.\\%c:", letter);
-        HANDLE h = CreateFileA(vol_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) continue;
-
-        VOLUME_DISK_EXTENTS extents{};
-        DWORD bytes = 0;
-        if (DeviceIoControl(h, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, &extents, sizeof(extents), &bytes, nullptr)) {
-            if (extents.NumberOfDiskExtents > 0) {
-                DWORD disk_num = extents.Extents[0].DiskNumber;
-                std::string label;
-                label.push_back(letter);
-                label.append(":\\");
-                if (!result[disk_num].empty()) {
-                    result[disk_num].append(", ");
-                }
-                result[disk_num].append(label);
-            }
-        }
-        CloseHandle(h);
-    }
-    return result;
 }
 
 // Zero-elevation native COM WMI query for Win32_DiskDrive (spawns zero child processes)
@@ -318,15 +506,13 @@ extern "C" int aegis_hal_enumerate_devices(
 
     DWORD boot_disk = get_system_disk_number();
     auto wmi_disks = query_wmi_disk_drives();
-    auto drive_letters = query_drive_letters_by_disk();
+    auto volumes_by_disk = query_volumes_by_disk();
     size_t written = 0;
 
     for (DWORD idx = 0; idx < 32 && written < max_count; ++idx) {
         char path[64];
         std::snprintf(path, sizeof(path), "\\\\.\\PhysicalDrive%lu", static_cast<unsigned long>(idx));
 
-        // Try GENERIC_READ first so IOCTL_DISK_GET_LENGTH_INFO & geometry succeed when elevated;
-        // fall back to metadata-only access (0) when running without Administrator privileges.
         HANDLE h = CreateFileA(
             path,
             GENERIC_READ,
@@ -391,7 +577,6 @@ extern "C" int aegis_hal_enumerate_devices(
                 }
             }
 
-            // Detect SSD/Flash accurately via SeekPenalty descriptor
             STORAGE_PROPERTY_QUERY seek_query{};
             seek_query.PropertyId = StorageDeviceSeekPenaltyProperty;
             seek_query.QueryType = PropertyStandardQuery;
@@ -421,15 +606,11 @@ extern "C" int aegis_hal_enumerate_devices(
                 }
             }
 
-            GET_DISK_ATTRIBUTES attrs{};
-            if (DeviceIoControl(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, nullptr, 0, &attrs, sizeof(attrs), &bytes, nullptr)) {
-                d.is_read_only = (attrs.Attributes & DISK_ATTRIBUTE_READ_ONLY) ? 1 : 0;
-            }
+            d.is_read_only = query_handle_read_only(h) ? 1 : 0;
 
             CloseHandle(h);
         }
 
-        // Enrich with zero-elevation WMI data (fixes 0 B capacity and missing vendor/model/firmware)
         std::string final_vendor = is_generic_vendor(ioctl_vendor) ? "" : ioctl_vendor;
         std::string final_model = combine_vendor_and_model(final_vendor, ioctl_product);
         std::string final_rev = ioctl_rev;
@@ -483,9 +664,21 @@ extern "C" int aegis_hal_enumerate_devices(
         copy_cstr(d.firmware_revision, sizeof(d.firmware_revision), final_rev);
         copy_cstr(d.serial, sizeof(d.serial), final_serial);
 
-        auto mnt_it = drive_letters.find(idx);
-        if (mnt_it != drive_letters.end()) {
-            copy_cstr(d.mount_point, sizeof(d.mount_point), mnt_it->second);
+        auto mnt_it = volumes_by_disk.find(idx);
+        if (mnt_it != volumes_by_disk.end()) {
+            copy_cstr(d.mount_point, sizeof(d.mount_point), format_volumes_display(mnt_it->second));
+            if (!d.is_read_only && !mnt_it->second.empty()) {
+                bool all_vols_ro = true;
+                for (const auto& v : mnt_it->second) {
+                    if (!v.is_read_only_volume) {
+                        all_vols_ro = false;
+                        break;
+                    }
+                }
+                if (all_vols_ro) {
+                    d.is_read_only = 1;
+                }
+            }
         }
 
         written++;
@@ -509,15 +702,9 @@ extern "C" int aegis_hal_get_read_only(
         copy_cstr(err_buf, err_buf_len, "CreateFileA failed (Administrator privileges required)");
         return -2;
     }
-    GET_DISK_ATTRIBUTES attrs{};
-    DWORD bytes = 0;
-    BOOL ok = DeviceIoControl(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, nullptr, 0, &attrs, sizeof(attrs), &bytes, nullptr);
+    bool ro = query_handle_read_only(h);
     CloseHandle(h);
-    if (!ok) {
-        copy_cstr(err_buf, err_buf_len, "IOCTL_DISK_GET_DISK_ATTRIBUTES failed");
-        return -3;
-    }
-    *out_is_ro = (attrs.Attributes & DISK_ATTRIBUTE_READ_ONLY) ? 1 : 0;
+    *out_is_ro = ro ? 1 : 0;
     return 0;
 }
 
@@ -531,23 +718,102 @@ extern "C" int aegis_hal_set_read_only(
         copy_cstr(err_buf, err_buf_len, "Invalid device_path");
         return -1;
     }
-    HANDLE h = CreateFileA(device_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+
+    HANDLE h = CreateFileA(
+        device_path,
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr
+    );
     if (h == INVALID_HANDLE_VALUE) {
-        copy_cstr(err_buf, err_buf_len, "CreateFileA failed (Administrator privileges required)");
+        DWORD e = GetLastError();
+        char msg[256];
+        std::snprintf(
+            msg,
+            sizeof(msg),
+            "Se requieren privilegios de Administrador para bloquear %s (Win32 error %lu)",
+            device_path,
+            static_cast<unsigned long>(e)
+        );
+        copy_cstr(err_buf, err_buf_len, msg);
         return -2;
     }
+
+    // Check bus type so we can also sync USBSTOR StorageDevicePolicies for removable USB media
+    bool is_usb_bus = false;
+    {
+        STORAGE_PROPERTY_QUERY q{};
+        q.PropertyId = StorageDeviceProperty;
+        q.QueryType = PropertyStandardQuery;
+        BYTE buf[512] = {0};
+        DWORD b = 0;
+        if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q), buf, sizeof(buf), &b, nullptr)) {
+            auto* desc = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buf);
+            is_usb_bus = (desc->BusType == BusTypeUsb);
+        }
+    }
+
+    // If unlocking a USB destination drive, ensure global USBSTOR WriteProtect does not override it
+    if (is_usb_bus && !enable_ro) {
+        set_usb_storage_policy_registry(false);
+    }
+
     SET_DISK_ATTRIBUTES attrs{};
     attrs.Version = sizeof(SET_DISK_ATTRIBUTES);
     attrs.Persist = TRUE;
     attrs.AttributesMask = DISK_ATTRIBUTE_READ_ONLY;
     attrs.Attributes = enable_ro ? DISK_ATTRIBUTE_READ_ONLY : 0;
+
     DWORD bytes = 0;
     BOOL ok = DeviceIoControl(h, IOCTL_DISK_SET_DISK_ATTRIBUTES, &attrs, sizeof(attrs), nullptr, 0, &bytes, nullptr);
-    CloseHandle(h);
     if (!ok) {
-        copy_cstr(err_buf, err_buf_len, "IOCTL_DISK_SET_DISK_ATTRIBUTES failed");
+        // Removable USB flash drives often reject Persist=TRUE; retry with Persist=FALSE
+        attrs.Persist = FALSE;
+        ok = DeviceIoControl(h, IOCTL_DISK_SET_DISK_ATTRIBUTES, &attrs, sizeof(attrs), nullptr, 0, &bytes, nullptr);
+    }
+    DWORD set_err = ok ? 0 : GetLastError();
+
+    // Force Windows partition manager & volume stack to refresh immediately
+    DeviceIoControl(h, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &bytes, nullptr);
+
+    DWORD disk_num = 0;
+    if (parse_physical_drive_index(device_path, &disk_num)) {
+        refresh_mounted_volumes_for_disk(disk_num);
+    }
+
+    if (is_usb_bus && enable_ro) {
+        set_usb_storage_policy_registry(true);
+    }
+
+    // Authoritative post-enforcement verification
+    bool verified_ro = query_handle_read_only(h);
+    CloseHandle(h);
+
+    if (!ok) {
+        char msg[256];
+        std::snprintf(
+            msg,
+            sizeof(msg),
+            "IOCTL_DISK_SET_DISK_ATTRIBUTES fallo en %s (Win32 error %lu)",
+            device_path,
+            static_cast<unsigned long>(set_err)
+        );
+        copy_cstr(err_buf, err_buf_len, msg);
         return -3;
     }
+
+    if (enable_ro && !verified_ro) {
+        copy_cstr(
+            err_buf,
+            err_buf_len,
+            "Windows acepto IOCTL pero el volumen aun reporta escritura habilitada (verifique privilegios de Administrador y reconecte el medio)"
+        );
+        return -4;
+    }
+
     return 0;
 }
 

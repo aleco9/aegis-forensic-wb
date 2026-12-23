@@ -23,8 +23,10 @@ impl BlockDevicePort for OsNativeBlockAdapter {
             .map(|d| {
                 let state = if d.is_boot_disk {
                     DeviceProtectionState::TrustedSystem
-                } else {
+                } else if d.is_read_only {
                     DeviceProtectionState::WriteBlocked
+                } else {
+                    DeviceProtectionState::Unprotected
                 };
                 StorageDevice {
                     device_id: d.device_id,
@@ -45,6 +47,7 @@ impl BlockDevicePort for OsNativeBlockAdapter {
                     mount_point: d.mount_point,
                     is_virtual: false,
                     last_authorization_reason: None,
+                    enforcement_error: None,
                     blocked_command_count: 0,
                 }
             })
@@ -185,6 +188,7 @@ impl VirtualBlockDeviceAdapter {
             mount_point: format!("/mnt/aegis-virtual/{}", device_id),
             is_virtual: true,
             last_authorization_reason: None,
+            enforcement_error: None,
             blocked_command_count: 0,
         };
 

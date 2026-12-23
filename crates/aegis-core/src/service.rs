@@ -11,6 +11,7 @@ use crate::ports::{AuditLedgerPort, BlockDevicePort, PersistedPolicyConfig, Poli
 use crate::validation::DaubertValidator;
 use aegis_hal_ffi::{platform_name, BusType};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -37,6 +38,9 @@ pub struct AegisForensicEngine {
     policy_store: JsonPolicyStore,
     policy_config: Mutex<PersistedPolicyConfig>,
     examiner: Mutex<ExaminerProfile>,
+    authorized_physical_destinations: Mutex<HashMap<String, String>>,
+    auto_block_attempted: Mutex<HashSet<String>>,
+    physical_enforcement_errors: Mutex<HashMap<String, String>>,
     data_dir: PathBuf,
     virtual_workdir: PathBuf,
 }
@@ -92,6 +96,9 @@ impl AegisForensicEngine {
             policy_store,
             policy_config: Mutex::new(policy_config),
             examiner: Mutex::new(ExaminerProfile::default()),
+            authorized_physical_destinations: Mutex::new(HashMap::new()),
+            auto_block_attempted: Mutex::new(HashSet::new()),
+            physical_enforcement_errors: Mutex::new(HashMap::new()),
             data_dir: dir,
             virtual_workdir,
         };
@@ -141,6 +148,12 @@ impl AegisForensicEngine {
         let mut cfg = self.policy_config.lock().expect("policy poisoned");
         cfg.auto_block_new_devices = enabled;
         self.policy_store.save(&cfg)?;
+        if enabled {
+            self.auto_block_attempted
+                .lock()
+                .expect("auto_block_attempted poisoned")
+                .clear();
+        }
         let ex = self.examiner();
         self.audit_ledger.record(AuditEntryInput {
             event_type: "AUTO_BLOCK_POLICY_CHANGED".to_string(),
@@ -163,10 +176,108 @@ impl AegisForensicEngine {
     }
 
     pub fn scan_devices(&self) -> AegisResult<Vec<StorageDevice>> {
-        let mut all = self.os_adapter.list_devices().unwrap_or_default();
+        let auto_block = self
+            .policy_config
+            .lock()
+            .expect("policy poisoned")
+            .auto_block_new_devices;
+
+        let mut physical = self.os_adapter.list_devices().unwrap_or_default();
+
+        // Active OS-level Auto-Block enforcement for newly connected unprotected physical drives
+        if auto_block {
+            let mut need_rescan = false;
+            for dev in &physical {
+                if dev.is_boot_disk || dev.state != DeviceProtectionState::Unprotected {
+                    continue;
+                }
+                let is_authorized = self
+                    .authorized_physical_destinations
+                    .lock()
+                    .expect("authorized_physical_destinations poisoned")
+                    .contains_key(&dev.device_id);
+                if is_authorized {
+                    continue;
+                }
+                let already_attempted = self
+                    .auto_block_attempted
+                    .lock()
+                    .expect("auto_block_attempted poisoned")
+                    .contains(&dev.device_id);
+                if already_attempted {
+                    continue;
+                }
+
+                self.auto_block_attempted
+                    .lock()
+                    .expect("auto_block_attempted poisoned")
+                    .insert(dev.device_id.clone());
+
+                match self.os_adapter.set_write_blocked(&dev.device_id, true) {
+                    Ok(()) => {
+                        self.physical_enforcement_errors
+                            .lock()
+                            .expect("physical_enforcement_errors poisoned")
+                            .remove(&dev.device_id);
+                        let ex = self.examiner();
+                        let _ = self.audit_ledger.record(AuditEntryInput {
+                            event_type: "AUTO_BLOCK_ENFORCED".to_string(),
+                            device_id: dev.device_id.clone(),
+                            protocol: None,
+                            opcode_hex: None,
+                            verdict: None,
+                            summary_es: format!(
+                                "Auto-Bloqueo aplicado y verificado en el SO sobre dispositivo fisico {}",
+                                dev.device_id
+                            ),
+                            summary_en: format!(
+                                "OS-level Auto-Block enforced and verified on physical device {}",
+                                dev.device_id
+                            ),
+                            examiner: ex.examiner_name,
+                            case_number: ex.case_number,
+                        });
+                        need_rescan = true;
+                    }
+                    Err(e) => {
+                        self.physical_enforcement_errors
+                            .lock()
+                            .expect("physical_enforcement_errors poisoned")
+                            .insert(dev.device_id.clone(), e.to_string());
+                    }
+                }
+            }
+            if need_rescan {
+                physical = self.os_adapter.list_devices().unwrap_or_default();
+            }
+        }
+
+        // Reconcile honest physical device states with explicit destination authorizations and errors
+        let auth_map = self
+            .authorized_physical_destinations
+            .lock()
+            .expect("authorized_physical_destinations poisoned")
+            .clone();
+        let err_map = self
+            .physical_enforcement_errors
+            .lock()
+            .expect("physical_enforcement_errors poisoned")
+            .clone();
+
+        for dev in &mut physical {
+            if dev.state == DeviceProtectionState::Unprotected {
+                if let Some(reason) = auth_map.get(&dev.device_id) {
+                    dev.state = DeviceProtectionState::AuthorizedDestination;
+                    dev.last_authorization_reason = Some(reason.clone());
+                } else if let Some(err) = err_map.get(&dev.device_id) {
+                    dev.enforcement_error = Some(err.clone());
+                }
+            }
+        }
+
         let mut virt = self.virtual_adapter.list_devices()?;
-        all.append(&mut virt);
-        Ok(all)
+        physical.append(&mut virt);
+        Ok(physical)
     }
 
     pub fn status(&self) -> AegisResult<EngineStatus> {
@@ -238,6 +349,14 @@ impl AegisForensicEngine {
 
         // Physical OS device path
         self.os_adapter.set_write_blocked(device_id, true)?;
+        self.authorized_physical_destinations
+            .lock()
+            .expect("authorized_physical_destinations poisoned")
+            .remove(device_id);
+        self.physical_enforcement_errors
+            .lock()
+            .expect("physical_enforcement_errors poisoned")
+            .remove(device_id);
         let updated = self
             .os_adapter
             .list_devices()?
@@ -332,6 +451,14 @@ impl AegisForensicEngine {
             confirmation_token,
         )?;
         self.os_adapter.set_write_blocked(device_id, false)?;
+        self.authorized_physical_destinations
+            .lock()
+            .expect("authorized_physical_destinations poisoned")
+            .insert(dev.device_id.clone(), justification.trim().to_string());
+        self.physical_enforcement_errors
+            .lock()
+            .expect("physical_enforcement_errors poisoned")
+            .remove(&dev.device_id);
         let ex = self.examiner();
         self.audit_ledger.record(AuditEntryInput {
             event_type: "DESTINATION_AUTHORIZED_RW".to_string(),
@@ -368,6 +495,28 @@ impl AegisForensicEngine {
 
     pub fn block_all_external(&self) -> AegisResult<usize> {
         let mut count = 0usize;
+        self.authorized_physical_destinations
+            .lock()
+            .expect("authorized_physical_destinations poisoned")
+            .clear();
+        self.auto_block_attempted
+            .lock()
+            .expect("auto_block_attempted poisoned")
+            .clear();
+
+        for dev in self.os_adapter.list_devices().unwrap_or_default() {
+            if !dev.is_boot_disk {
+                match self.block_device(&dev.device_id) {
+                    Ok(_) => count += 1,
+                    Err(e) => {
+                        self.physical_enforcement_errors
+                            .lock()
+                            .expect("physical_enforcement_errors poisoned")
+                            .insert(dev.device_id.clone(), e.to_string());
+                    }
+                }
+            }
+        }
         for dev in self.virtual_adapter.list_devices()? {
             if !dev.is_boot_disk {
                 self.block_device(&dev.device_id)?;

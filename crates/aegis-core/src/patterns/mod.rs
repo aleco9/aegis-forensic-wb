@@ -193,9 +193,9 @@ impl CommandInspectionChain {
         let classification = classify_command(request.protocol, request.opcode, request.sub_opcode);
 
         let initial_allowed = match device_state {
-            DeviceProtectionState::AuthorizedDestination | DeviceProtectionState::TrustedSystem => {
-                true
-            }
+            DeviceProtectionState::AuthorizedDestination
+            | DeviceProtectionState::TrustedSystem
+            | DeviceProtectionState::Unprotected => true,
             DeviceProtectionState::WriteBlocked | DeviceProtectionState::Quarantined => {
                 classification.is_allowed_read_only
             }

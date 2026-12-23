@@ -54,6 +54,7 @@ mod tests {
             mount_point: "/".into(),
             is_virtual: false,
             last_authorization_reason: None,
+            enforcement_error: None,
             blocked_command_count: 0,
         };
         assert!(DeviceProtectionStateMachine::transition_to_write_blocked(&mut boot).is_err());

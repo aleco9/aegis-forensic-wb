@@ -4,6 +4,17 @@ All notable changes to **Aegis Forensic Write Blocker (`aegis-forensic-wb`)** ar
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-23
+
+### Fixed (Critical Forensic Security Fix)
+- **Real OS-Level Windows Write-Blocking Enforcement & Zero-Lie Verification (`native/windows/vds_ioctl_hal.cpp`, `crates/aegis-core/src/adapters/mod.rs`, `crates/aegis-core/src/service.rs`, `desktop/src-tauri/build.rs`)**:
+  - Fixed P0 false-positive bug where non-boot physical devices were displayed as `WRITE_BLOCKED` even when the OS still allowed writes. Added honest `DeviceProtectionState::Unprotected` (`SIN PROTECCIÓN (ESCRITURA ABIERTA)`) state so Aegis NEVER reports a disk as protected unless the OS kernel actually confirms read-only enforcement.
+  - Embedded Windows UAC `requireAdministrator` manifest in `desktop/src-tauri/build.rs` so Windows 10/11 grants Administrator privileges required for physical disk write-blocking.
+  - Upgraded `aegis_hal_set_read_only` on Windows to apply `IOCTL_DISK_SET_DISK_ATTRIBUTES` (`Persist=TRUE` with automatic fallback to `Persist=FALSE` for removable USB flash drives), `IOCTL_DISK_UPDATE_PROPERTIES`, `FSCTL_LOCK_VOLUME` + `FSCTL_DISMOUNT_VOLUME` on every mounted drive letter (`D:\`, etc.) so Windows Explorer immediately refuses file copies (`ERROR_WRITE_PROTECT`), `StorageDevicePolicies\WriteProtect` registry synchronization for USB mass storage, and post-enforcement verification via `IOCTL_DISK_IS_WRITABLE`.
+  - Updated `AegisForensicEngine::scan_devices()` and `block_all_external()` to actively enforce write-blocking on physical OS devices (not only virtual witness devices).
+- **USB Brand Recognition & Volume Label / Filesystem Display (`native/windows/vds_ioctl_hal.cpp`)**:
+  - Filtered generic `"USB"` vendor strings and added known-brand detection (`SanDisk`, `Kingston`, `Samsung`, etc.) plus `GetVolumeInformationA` to display real drive volume labels and filesystems (e.g., `D:\ [EVIDENCIA · exFAT]`).
+
 ## [1.0.2] - 2026-12-23
 
 ### Improved

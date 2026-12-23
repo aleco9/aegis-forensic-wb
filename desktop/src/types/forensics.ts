@@ -2,6 +2,7 @@ export type BusType = "USB" | "SATA" | "NVME" | "VIRTUAL" | "UNKNOWN";
 
 export type DeviceProtectionState =
   | "WRITE_BLOCKED"
+  | "UNPROTECTED"
   | "AUTHORIZED_DESTINATION"
   | "TRUSTED_SYSTEM"
   | "QUARANTINED";
@@ -30,6 +31,7 @@ export interface StorageDevice {
   mount_point: string;
   is_virtual: boolean;
   last_authorization_reason: string | null;
+  enforcement_error?: string | null;
   blocked_command_count: number;
 }
 

@@ -153,10 +153,10 @@ jobs:
         with:
           targets: aarch64-pc-windows-msvc
 
-      - name: Setup MSVC ARM64 developer environment
+      - name: Setup MSVC ARM64 developer environment (x64 host -> ARM64 target)
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: arm64
+          arch: amd64_arm64
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -167,9 +167,17 @@ jobs:
         working-directory: desktop
         run: npm ci
 
-      - name: Stage ARM64 sidecars (aegis-wb, aegis-daemon)
+      - name: Verify MSVC Hostx64\arm64 toolchain & stage ARM64 sidecars
         shell: pwsh
-        run: ./scripts/stage-sidecars.ps1 -Target aarch64-pc-windows-msvc
+        run: |
+          $ErrorActionPreference = "Stop"
+          $links = (& where.exe link.exe)
+          Write-Host "[PREFLIGHT] where.exe link.exe ->`n$($links -join "`n")"
+          $firstLink = $links | Select-Object -First 1
+          if ($firstLink -notmatch "Hostx64\\arm64\\link\.exe$") {
+            throw "Expected MSVC Hostx64\arm64\link.exe as primary linker, got: $firstLink"
+          }
+          ./scripts/stage-sidecars.ps1 -Target aarch64-pc-windows-msvc
 
       - name: Build Tauri ARM64 NSIS installer
         working-directory: desktop

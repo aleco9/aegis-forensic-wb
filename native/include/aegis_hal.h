@@ -48,7 +48,9 @@ typedef struct AegisCommandClassification {
 typedef struct AegisDeviceDescriptor {
     char device_id[128];
     char device_path[256];
+    char vendor[128];
     char model[128];
+    char firmware_revision[64];
     char serial[128];
     uint8_t bus_type;
     uint64_t size_bytes;

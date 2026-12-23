@@ -3,17 +3,17 @@ import { describe, expect, it } from "vitest";
 import App from "./App";
 
 describe("Aegis Forensic Write Blocker Console", () => {
-  it("renders Spanish judicial terminology by default with SSD GC alert", async () => {
+  it("renders Spanish judicial terminology, contextual protection status, and device details", async () => {
     render(<App />);
     expect(screen.getByText("Aegis Forensic Write Blocker")).toBeInTheDocument();
     expect(screen.getByText("Auto-Bloquear Nuevos Dispositivos")).toBeInTheDocument();
-    expect(screen.getByText("Bloquear Todo Medio Externo")).toBeInTheDocument();
     expect(
       screen.getByText(/Advertencia Pericial Obligatoria — SSD \/ NVMe Garbage Collection/i)
     ).toBeInTheDocument();
 
     await waitFor(() => {
       expect(screen.getByText(/Aegis Virtual USB Witness Media/i)).toBeInTheDocument();
+      expect(screen.getByText(/Todos los Medios Externos Protegidos \(3\/3\)/i)).toBeInTheDocument();
     });
   });
 
@@ -25,10 +25,10 @@ describe("Aegis Forensic Write Blocker Console", () => {
     const toggleBtn = screen.getByLabelText("Toggle Language");
     fireEvent.click(toggleBtn);
     expect(screen.getByText("Auto-Block New Devices")).toBeInTheDocument();
-    expect(screen.getByText("Block All External Media")).toBeInTheDocument();
+    expect(screen.getByText(/All External Media Protected \(3\/3\)/i)).toBeInTheDocument();
   });
 
-  it("enforces double confirmation modal for Authorized Destination RW", async () => {
+  it("guides 2-step confirmation modal and activates emergency re-lock when destination is authorized", async () => {
     render(<App />);
     await waitFor(() => {
       expect(screen.getAllByText("Autorizar Destino (L/E)").length).toBeGreaterThan(0);
@@ -38,10 +38,27 @@ describe("Aegis Forensic Write Blocker Console", () => {
       screen.getByText(/Doble Confirmación Pericial — Autorizar Destino Lectura\/Escritura/i)
     ).toBeInTheDocument();
 
-    // Submitting without reason/token fails with validation error
-    fireEvent.click(screen.getByText("Confirmar Autorización L/E"));
+    const confirmBtn = screen.getByRole("button", { name: "Confirmar Autorización L/E" });
+    expect(confirmBtn).toBeDisabled();
+
+    // Step 1: Use quick template button
+    fireEvent.click(screen.getByText(/Usar motivo estándar/i));
+    expect(confirmBtn).toBeDisabled();
+
+    // Step 2: Enter exact confirmation code
+    const tokenInput = screen.getByPlaceholderText(/Escriba o pegue aquí el código mostrado arriba/i);
+    fireEvent.change(tokenInput, { target: { value: "AUTHORIZE-RW-virt-usb-01" } });
+    expect(confirmBtn).toBeEnabled();
+
+    fireEvent.click(confirmBtn);
     await waitFor(() => {
-      expect(screen.getByText(/at least 8 characters/i)).toBeInTheDocument();
+      expect(screen.getByText(/Re-Bloquear Destinos Activos \(1\)/i)).toBeInTheDocument();
+    });
+
+    // Clicking emergency re-lock returns all external media to protected state
+    fireEvent.click(screen.getByText(/Re-Bloquear Destinos Activos \(1\)/i));
+    await waitFor(() => {
+      expect(screen.getByText(/Todos los Medios Externos Protegidos \(3\/3\)/i)).toBeInTheDocument();
     });
   });
 

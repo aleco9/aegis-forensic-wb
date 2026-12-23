@@ -707,6 +707,9 @@ fn check_os_write_block_layer() -> DoctorCheck {
 
 #[cfg(target_os = "windows")]
 fn check_os_write_block_layer() -> DoctorCheck {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let storage_policy_ok = std::process::Command::new("reg")
         .args([
             "query",
@@ -714,6 +717,7 @@ fn check_os_write_block_layer() -> DoctorCheck {
             "/v",
             "WriteProtect",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("0x1"))
         .unwrap_or(false);
@@ -723,6 +727,7 @@ fn check_os_write_block_layer() -> DoctorCheck {
             "query",
             r"HKLM\SYSTEM\CurrentControlSet\Services\aegis_diskflt",
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
@@ -1032,7 +1037,7 @@ mod tests {
         let engine = AegisForensicEngine::new(dir.path()).unwrap();
         let report = engine.run_diagnostics().unwrap();
 
-        assert_eq!(report.version, "1.0.0");
+        assert_eq!(report.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(report.summary.total, 7);
         assert_eq!(report.checks.len(), 7);
 

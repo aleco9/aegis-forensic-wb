@@ -29,7 +29,9 @@ impl BlockDevicePort for OsNativeBlockAdapter {
                 StorageDevice {
                     device_id: d.device_id,
                     device_path: d.device_path,
+                    vendor: d.vendor,
                     model: d.model,
+                    firmware_revision: d.firmware_revision,
                     serial: d.serial,
                     bus_type: d.bus_type,
                     size_bytes: d.size_bytes,
@@ -163,7 +165,9 @@ impl VirtualBlockDeviceAdapter {
         let dev = StorageDevice {
             device_id: device_id.to_string(),
             device_path: path.display().to_string(),
+            vendor: "Aegis Virtual Lab".to_string(),
             model: format!("Aegis Virtual {:?} Witness Media", bus_type),
+            firmware_revision: "1.0".to_string(),
             serial: format!("AEGIS-VSN-{}", device_id.to_uppercase()),
             bus_type,
             size_bytes: actual_size,

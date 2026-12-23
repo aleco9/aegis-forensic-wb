@@ -4,6 +4,14 @@ All notable changes to **Aegis Forensic Write Blocker (`aegis-forensic-wb`)** ar
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-23
+
+### Fixed & Improved
+- **Windows Zero-Console Daemon Launch (`desktop/src-tauri/src/lib.rs`, `crates/aegis-core/src/diagnostics.rs`)**: Applied `CREATE_NO_WINDOW` (`0x08000000`) when spawning `aegis-daemon.exe` and `reg.exe` on Windows so launching the DFIR Console never opens a blank Windows Terminal window.
+- **Full Windows Hardware Discovery & Real Capacity Without Elevation (`native/windows/vds_ioctl_hal.cpp`, `native/include/aegis_hal.h`)**: Added `vendor` and `firmware_revision` fields across the C ABI, Rust FFI, and Desktop UI; added `GENERIC_READ` + `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` + `StorageDeviceSeekPenaltyProperty` + native COM WMI (`Win32_DiskDrive` via `IWbemLocator`, zero child processes) + logical drive letter mapping so real storage capacity (fixing `0 B`), brand, full model, serial, firmware, and drive letters display accurately even without Administrator privileges.
+- **Contextual External Media Protection Button & Live Hot-Plug Detection (`desktop/src/App.tsx`)**: Replaced the always-red emergency button with a calm emerald status indicator (`Todos los Medios Externos Protegidos (N/N)`) when all external media are already read-only, activating in pulsing red (`Re-Bloquear Destinos Activos (N)`) only when at least one destination drive is unlocked for Read/Write; added automatic 3-second hot-plug polling with toast notifications when new devices are connected.
+- **Guided 2-Step Forensic Confirmation Modal (`desktop/src/App.tsx`, `desktop/src/i18n/translations.ts`)**: Redesigned the Read/Write authorization modal with a Target Device verification summary card, Step 1 live character counter + standard forensic reason quick-fill button, Step 2 plain-language instructions + highlighted safety code + 1-click "Copiar código" button + non-misleading placeholder + live verification badge and button guard.
+
 ## [1.0.0] - 2026-12-23
 
 ### Added

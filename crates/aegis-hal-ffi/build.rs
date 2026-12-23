@@ -30,6 +30,9 @@ fn main() {
         }
         "windows" => {
             build.file(native_dir.join("windows/vds_ioctl_hal.cpp"));
+            println!("cargo:rustc-link-lib=wbemuuid");
+            println!("cargo:rustc-link-lib=ole32");
+            println!("cargo:rustc-link-lib=oleaut32");
         }
         _ => {
             build.file(native_dir.join("linux/blockdev_hal.cpp"));

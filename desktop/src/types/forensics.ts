@@ -14,7 +14,9 @@ export interface DualTimestamp {
 export interface StorageDevice {
   device_id: string;
   device_path: string;
+  vendor?: string;
   model: string;
+  firmware_revision?: string;
   serial: string;
   bus_type: BusType;
   size_bytes: number;

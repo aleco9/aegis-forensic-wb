@@ -41,7 +41,9 @@ impl Default for CAegisCommandClassification {
 struct CAegisDeviceDescriptor {
     device_id: [c_char; 128],
     device_path: [c_char; 256],
+    vendor: [c_char; 128],
     model: [c_char; 128],
+    firmware_revision: [c_char; 64],
     serial: [c_char; 128],
     bus_type: u8,
     size_bytes: u64,
@@ -60,7 +62,9 @@ impl Default for CAegisDeviceDescriptor {
         Self {
             device_id: [0; 128],
             device_path: [0; 256],
+            vendor: [0; 128],
             model: [0; 128],
+            firmware_revision: [0; 64],
             serial: [0; 128],
             bus_type: 0,
             size_bytes: 0,
@@ -183,7 +187,9 @@ pub struct CommandClassification {
 pub struct NativeDeviceDescriptor {
     pub device_id: String,
     pub device_path: String,
+    pub vendor: String,
     pub model: String,
+    pub firmware_revision: String,
     pub serial: String,
     pub bus_type: BusType,
     pub size_bytes: u64,
@@ -235,7 +241,9 @@ pub fn enumerate_native_devices(max_count: usize) -> Vec<NativeDeviceDescriptor>
         .map(|raw| NativeDeviceDescriptor {
             device_id: c_buf_to_string(&raw.device_id),
             device_path: c_buf_to_string(&raw.device_path),
+            vendor: c_buf_to_string(&raw.vendor),
             model: c_buf_to_string(&raw.model),
+            firmware_revision: c_buf_to_string(&raw.firmware_revision),
             serial: c_buf_to_string(&raw.serial),
             bus_type: BusType::from(raw.bus_type),
             size_bytes: raw.size_bytes,

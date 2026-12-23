@@ -38,7 +38,9 @@ mod tests {
         let mut boot = StorageDevice {
             device_id: "disk0".into(),
             device_path: "/dev/disk0".into(),
+            vendor: "AegisTest".into(),
             model: "System NVMe".into(),
+            firmware_revision: "1.0".into(),
             serial: "SYS001".into(),
             bus_type: BusType::Nvme,
             size_bytes: 1_000_000,

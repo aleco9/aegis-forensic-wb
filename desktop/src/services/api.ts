@@ -37,7 +37,9 @@ const fallbackDevices: StorageDevice[] = [
   {
     device_id: "disk0s1",
     device_path: "/dev/disk0s1",
+    vendor: "Apple",
     model: "Apple Fabric NVMe System SSD",
+    firmware_revision: "1.0",
     serial: "SYS-BOOT-0001",
     bus_type: "NVME",
     size_bytes: 512 * 1024 * 1024 * 1024,
@@ -56,7 +58,9 @@ const fallbackDevices: StorageDevice[] = [
   {
     device_id: "virt-usb-01",
     device_path: "/tmp/aegis/virt_usb_evidence.img",
+    vendor: "Aegis Virtual Lab",
     model: "Aegis Virtual USB Witness Media",
+    firmware_revision: "1.0",
     serial: "AEGIS-VSN-USB-01",
     bus_type: "USB",
     size_bytes: 262144,
@@ -75,7 +79,9 @@ const fallbackDevices: StorageDevice[] = [
   {
     device_id: "virt-sata-01",
     device_path: "/tmp/aegis/virt_sata_evidence.img",
+    vendor: "Aegis Virtual Lab",
     model: "Aegis Virtual SATA Witness HDD (HPA Flag)",
+    firmware_revision: "1.0",
     serial: "AEGIS-VSN-SATA-01",
     bus_type: "SATA",
     size_bytes: 524288,
@@ -94,7 +100,9 @@ const fallbackDevices: StorageDevice[] = [
   {
     device_id: "virt-nvme-01",
     device_path: "/tmp/aegis/virt_nvme_evidence.img",
+    vendor: "Aegis Virtual Lab",
     model: "Aegis Virtual NVMe Witness SSD",
+    firmware_revision: "1.0",
     serial: "AEGIS-VSN-NVME-01",
     bus_type: "NVME",
     size_bytes: 262144,
@@ -138,7 +146,7 @@ export const forensicsApi = {
     if (isTauriRuntime()) return tauriInvoke<EngineStatus>("get_status");
     return {
       platform: "web-preview",
-      version: "1.0.0",
+      version: "1.0.1",
       auto_block_new_devices: fallbackAutoBlock,
       audit_chain_valid: true,
       audit_entry_count: fallbackAudit.length,

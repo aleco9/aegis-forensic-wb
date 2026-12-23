@@ -115,15 +115,27 @@ pub fn build_runtime_info(
     }
 }
 
-fn spawn_managed_daemon(daemon_addr: &str, daemon_data_dir: &Path) -> Option<Child> {
-    let bin = discover_binary("aegis-daemon")?;
-    let _ = std::fs::create_dir_all(daemon_data_dir);
-    Command::new(bin)
-        .env("AEGIS_DATA_DIR", daemon_data_dir)
+pub fn build_daemon_command(bin: &Path, daemon_addr: &str, daemon_data_dir: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.env("AEGIS_DATA_DIR", daemon_data_dir)
         .env("AEGIS_BIND_ADDR", daemon_addr)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Prevent Windows from flashing/opening a blank terminal window when launching aegis-daemon.exe
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn spawn_managed_daemon(daemon_addr: &str, daemon_data_dir: &Path) -> Option<Child> {
+    let bin = discover_binary("aegis-daemon")?;
+    let _ = std::fs::create_dir_all(daemon_data_dir);
+    build_daemon_command(&bin, daemon_addr, daemon_data_dir)
         .spawn()
         .ok()
 }
@@ -433,5 +445,22 @@ mod tests {
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("\"daemon_managed_by_gui\":true"));
         assert!(json.contains("\"daemon_url\":\"http://127.0.0.1:17420\""));
+    }
+
+    #[test]
+    fn build_daemon_command_sets_isolated_env_and_program() {
+        let bin = PathBuf::from("/usr/local/bin/aegis-daemon");
+        let dir = PathBuf::from("/tmp/aegis-gui/daemon");
+        let cmd = build_daemon_command(&bin, DEFAULT_DAEMON_ADDR, &dir);
+        assert_eq!(cmd.get_program(), bin.as_os_str());
+        let envs: Vec<(String, String)> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_string_lossy().into(), v?.to_string_lossy().into())))
+            .collect();
+        assert!(envs.contains(&("AEGIS_DATA_DIR".to_string(), dir.display().to_string())));
+        assert!(envs.contains(&(
+            "AEGIS_BIND_ADDR".to_string(),
+            DEFAULT_DAEMON_ADDR.to_string()
+        )));
     }
 }

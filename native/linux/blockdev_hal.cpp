@@ -94,9 +94,16 @@ extern "C" int aegis_hal_enumerate_devices(
         copy_cstr(d.device_id, sizeof(d.device_id), name);
         copy_cstr(d.device_path, sizeof(d.device_path), dev_path);
 
+        std::string vendor = read_sysfs_line("/sys/block/" + name + "/device/vendor");
         std::string model = read_sysfs_line("/sys/block/" + name + "/device/model");
+        std::string rev = read_sysfs_line("/sys/block/" + name + "/device/rev");
+        if (rev.empty()) {
+            rev = read_sysfs_line("/sys/block/" + name + "/device/firmware_rev");
+        }
         std::string serial = read_sysfs_line("/sys/block/" + name + "/device/serial");
+        copy_cstr(d.vendor, sizeof(d.vendor), vendor);
         copy_cstr(d.model, sizeof(d.model), model.empty() ? "Linux Block Device" : model);
+        copy_cstr(d.firmware_revision, sizeof(d.firmware_revision), rev);
         copy_cstr(d.serial, sizeof(d.serial), serial.empty() ? name : serial);
 
         std::string sectors_str = read_sysfs_line("/sys/block/" + name + "/size");

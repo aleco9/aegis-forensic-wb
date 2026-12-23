@@ -44,7 +44,7 @@ fn doctor_format_json_succeeds_with_seven_checks() {
         let report: Value =
             serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON DoctorReport");
 
-        assert_eq!(report["version"], "1.0.0");
+        assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(report["summary"]["total"], 7);
         assert_eq!(report["summary"]["failed"], 0);
         let overall = report["overall_status"].as_str().unwrap_or("");
@@ -86,7 +86,10 @@ fn doctor_text_and_strict_warn_exit_codes() {
     );
     let stdout = String::from_utf8_lossy(&text_out.stdout);
     assert!(
-        stdout.contains("Aegis Forensic Write Blocker Doctor v1.0.0"),
+        stdout.contains(&format!(
+            "Aegis Forensic Write Blocker Doctor v{}",
+            env!("CARGO_PKG_VERSION")
+        )),
         "unexpected text header: {stdout}"
     );
     assert!(

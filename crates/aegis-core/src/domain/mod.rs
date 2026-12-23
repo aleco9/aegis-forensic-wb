@@ -38,7 +38,11 @@ pub enum DeviceProtectionState {
 pub struct StorageDevice {
     pub device_id: String,
     pub device_path: String,
+    #[serde(default)]
+    pub vendor: String,
     pub model: String,
+    #[serde(default)]
+    pub firmware_revision: String,
     pub serial: String,
     pub bus_type: BusType,
     pub size_bytes: u64,

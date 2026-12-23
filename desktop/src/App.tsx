@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Download,
   FileCheck2,
   HardDrive,
+  Info,
   Lock,
   RefreshCw,
   ShieldAlert,
@@ -29,6 +32,7 @@ type TabKey = "topology" | "refusals" | "daubert" | "hasher";
 type BusFilter = "ALL" | BusType;
 
 function formatBytes(bytes: number): string {
+  if (bytes >= 1024 ** 4) return `${(bytes / 1024 ** 4).toFixed(2)} TB`;
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
   if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -53,12 +57,14 @@ export default function App() {
   const [rawReport, setRawReport] = useState<RawAcquisitionReport | null>(null);
   const [nowClock, setNowClock] = useState(() => new Date());
   const [bannerError, setBannerError] = useState<string | null>(null);
+  const [bannerInfo, setBannerInfo] = useState<string | null>(null);
 
   // Double-confirmation modal state
   const [authDevice, setAuthDevice] = useState<StorageDevice | null>(null);
   const [authReason, setAuthReason] = useState("");
   const [authToken, setAuthToken] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
+  const [tokenCopied, setTokenCopied] = useState(false);
 
   // Examiner profile modal state
   const [showExaminerModal, setShowExaminerModal] = useState(false);
@@ -71,38 +77,84 @@ export default function App() {
     language: "es",
   });
 
-  const refreshAll = useCallback(async () => {
+  // Track seen device IDs for live hot-plug detection notices
+  const knownDeviceIdsRef = useRef<Set<string> | null>(null);
+  const pollingBusyRef = useRef(false);
+  const langRef = useRef<Lang>(lang);
+  langRef.current = lang;
+
+  const refreshAll = useCallback(async (isBackgroundPoll = false) => {
+    if (isBackgroundPoll && pollingBusyRef.current) return;
+    pollingBusyRef.current = true;
     try {
       const [st, devs, logs] = await Promise.all([
         forensicsApi.getStatus(),
         forensicsApi.scanDevices(),
         forensicsApi.getAuditLog(),
       ]);
+
+      const currentIds = new Set(devs.map((d) => d.device_id));
+      if (knownDeviceIdsRef.current !== null && isBackgroundPoll) {
+        const newlyAdded = devs.filter((d) => !knownDeviceIdsRef.current?.has(d.device_id));
+        if (newlyAdded.length > 0) {
+          const labels = newlyAdded
+            .map((d) => `${d.model} (${formatBytes(d.size_bytes)})`)
+            .join(", ");
+          const prefix = TRANSLATIONS[langRef.current].hotPlugNoticePrefix;
+          setBannerInfo(`${prefix}: ${labels}`);
+        }
+      }
+      knownDeviceIdsRef.current = currentIds;
+
       setStatus(st);
       setDevices(devs);
       setAuditEntries(logs);
-      setExaminerForm(st.examiner);
+      if (!isBackgroundPoll) {
+        setExaminerForm(st.examiner);
+      }
       setBannerError(null);
     } catch (err) {
-      setBannerError(err instanceof Error ? err.message : String(err));
+      if (!isBackgroundPoll) {
+        setBannerError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      pollingBusyRef.current = false;
     }
   }, []);
 
   useEffect(() => {
-    void refreshAll();
-    const timer = setInterval(() => setNowClock(new Date()), 1000);
-    return () => clearInterval(timer);
+    void refreshAll(false);
+    const clockTimer = setInterval(() => setNowClock(new Date()), 1000);
+    // Automatic hot-plug device detection every 3 seconds while app is running
+    const hotPlugTimer = setInterval(() => {
+      void refreshAll(true);
+    }, 3000);
+    return () => {
+      clearInterval(clockTimer);
+      clearInterval(hotPlugTimer);
+    };
   }, [refreshAll]);
 
   const filteredDevices = devices.filter((d) =>
     busFilter === "ALL" ? true : d.bus_type === busFilter || (busFilter === "VIRTUAL" && d.is_virtual)
   );
 
+  const externalDevices = devices.filter((d) => d.state !== "TRUSTED_SYSTEM");
+  const protectedExternalCount = externalDevices.filter((d) => d.state === "WRITE_BLOCKED").length;
+  const unlockedExternalCount = externalDevices.filter(
+    (d) => d.state === "AUTHORIZED_DESTINATION"
+  ).length;
+
+  const expectedAuthToken = authDevice ? `AUTHORIZE-RW-${authDevice.device_id}` : "";
+  const isReasonValid = authReason.trim().length >= 8;
+  const isTokenMatched = authDevice !== null && authToken.trim() === expectedAuthToken;
+  const canConfirmAuth = isReasonValid && isTokenMatched;
+
   const handleToggleAutoBlock = async () => {
     if (!status) return;
     try {
       await forensicsApi.setAutoBlock(!status.auto_block_new_devices);
-      await refreshAll();
+      await refreshAll(false);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
@@ -111,7 +163,8 @@ export default function App() {
   const handleEmergencyBlockAll = async () => {
     try {
       await forensicsApi.blockAllExternal();
-      await refreshAll();
+      setBannerInfo(t.relockSuccessNotice);
+      await refreshAll(false);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
@@ -120,9 +173,22 @@ export default function App() {
   const handleBlockDevice = async (deviceId: string) => {
     try {
       await forensicsApi.blockDevice(deviceId);
-      await refreshAll();
+      await refreshAll(false);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCopyToken = async () => {
+    if (!expectedAuthToken) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(expectedAuthToken);
+      }
+      setTokenCopied(true);
+      setTimeout(() => setTokenCopied(false), 2000);
+    } catch {
+      // Fallback: focus/populate is intentionally left to manual paste if clipboard API is unavailable
     }
   };
 
@@ -134,7 +200,8 @@ export default function App() {
       setAuthDevice(null);
       setAuthReason("");
       setAuthToken("");
-      await refreshAll();
+      setTokenCopied(false);
+      await refreshAll(false);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : String(err));
     }
@@ -144,7 +211,7 @@ export default function App() {
     try {
       const rep = await forensicsApi.runDaubertValidation();
       setDaubertReport(rep);
-      await refreshAll();
+      await refreshAll(false);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
@@ -174,7 +241,7 @@ export default function App() {
     try {
       await forensicsApi.setExaminer({ ...examinerForm, language: lang });
       setShowExaminerModal(false);
-      await refreshAll();
+      await refreshAll(false);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : String(err));
     }
@@ -259,7 +326,7 @@ export default function App() {
             </label>
             <button
               type="button"
-              onClick={refreshAll}
+              onClick={() => void refreshAll(false)}
               className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-xs flex items-center gap-1.5 border border-slate-700"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -267,14 +334,26 @@ export default function App() {
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={handleEmergencyBlockAll}
-            className="px-4 py-2 rounded-md bg-red-600 hover:bg-red-500 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-2 shadow-lg shadow-red-950/50"
-          >
-            <ShieldAlert className="w-4 h-4" />
-            {t.emergencyBlockAll}
-          </button>
+          {unlockedExternalCount > 0 ? (
+            <button
+              type="button"
+              onClick={handleEmergencyBlockAll}
+              className="px-4 py-2 rounded-md bg-red-600 hover:bg-red-500 text-white text-xs font-bold uppercase tracking-wider flex items-center gap-2 shadow-lg shadow-red-950/50 animate-pulse"
+            >
+              <ShieldAlert className="w-4 h-4" />
+              {t.emergencyRelockActive} ({unlockedExternalCount})
+            </button>
+          ) : (
+            <div
+              title={t.allProtectedTooltip}
+              className="px-4 py-2 rounded-md bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 text-xs font-semibold flex items-center gap-2 select-none"
+            >
+              <Lock className="w-4 h-4 text-emerald-400" />
+              <span>
+                {t.allExternalProtected} ({protectedExternalCount}/{externalDevices.length})
+              </span>
+            </div>
+          )}
         </div>
       </header>
 
@@ -288,6 +367,22 @@ export default function App() {
             <p className="text-amber-100/85 mt-0.5">{t.ssdGcAlertBody}</p>
           </div>
         </div>
+
+        {bannerInfo && (
+          <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/35 p-3 text-xs text-emerald-200 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>{bannerInfo}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setBannerInfo(null)}
+              className="text-emerald-300/80 hover:text-white text-xs font-bold px-1.5"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         {bannerError && (
           <div className="rounded-lg border border-red-500/50 bg-red-950/40 p-3 text-xs text-red-200">
@@ -323,6 +418,11 @@ export default function App() {
         {/* TAB 1: Storage Topology Grid */}
         {activeTab === "topology" && (
           <section className="space-y-4">
+            <div className="rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 flex items-center gap-2.5 text-xs text-slate-300">
+              <Info className="w-4 h-4 text-sky-400 shrink-0" />
+              <span>{t.topologyHint}</span>
+            </div>
+
             <div className="flex flex-wrap items-center gap-2">
               {(["ALL", "USB", "SATA", "NVME", "VIRTUAL"] as BusFilter[]).map((bus) => (
                 <button
@@ -359,17 +459,20 @@ export default function App() {
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-2.5">
-                        <HardDrive className="w-5 h-5 text-slate-300" />
+                        <HardDrive className="w-5 h-5 text-slate-300 shrink-0" />
                         <div>
                           <h3 className="font-bold text-white text-sm">{dev.model}</h3>
                           <p className="text-xs font-mono text-slate-400">
-                            {dev.device_id} · {dev.bus_type} · {formatBytes(dev.size_bytes)}
+                            {dev.device_id} · {dev.bus_type} ·{" "}
+                            <span className="text-slate-200 font-semibold">
+                              {formatBytes(dev.size_bytes)}
+                            </span>
                           </p>
                         </div>
                       </div>
 
                       <span
-                        className={`px-2.5 py-1 rounded text-[11px] font-bold tracking-wide ${
+                        className={`px-2.5 py-1 rounded text-[11px] font-bold tracking-wide shrink-0 ${
                           isProtected
                             ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/50"
                             : isRw
@@ -385,16 +488,43 @@ export default function App() {
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2 text-xs text-slate-400 font-mono bg-slate-950/60 p-2.5 rounded-lg">
-                      <div>SN: {dev.serial}</div>
-                      <div>Sector: {dev.sector_size} B</div>
-                      <div>SSD/Flash: {dev.is_ssd ? "YES (GC Alert)" : "NO"}</div>
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs text-slate-400 font-mono bg-slate-950/60 p-2.5 rounded-lg">
+                      <div className="truncate" title={dev.vendor || t.fieldUnknown}>
+                        {t.fieldVendor}:{" "}
+                        <span className="text-slate-200">{dev.vendor || t.fieldUnknown}</span>
+                      </div>
+                      <div>
+                        {t.fieldCapacity}:{" "}
+                        <span className="text-slate-200">{formatBytes(dev.size_bytes)}</span>
+                      </div>
+                      <div className="truncate" title={dev.serial}>
+                        SN: <span className="text-slate-200">{dev.serial}</span>
+                      </div>
+                      <div>
+                        Sector: <span className="text-slate-200">{dev.sector_size} B</span>
+                      </div>
+                      <div className="truncate" title={dev.firmware_revision || t.fieldUnknown}>
+                        {t.fieldFirmware}:{" "}
+                        <span className="text-slate-200">
+                          {dev.firmware_revision || t.fieldUnknown}
+                        </span>
+                      </div>
+                      <div className="truncate" title={dev.mount_point || t.fieldUnknown}>
+                        {t.fieldMount}:{" "}
+                        <span className="text-slate-200">{dev.mount_point || "—"}</span>
+                      </div>
+                      <div>
+                        SSD/Flash:{" "}
+                        <span className={dev.is_ssd ? "text-amber-300" : "text-slate-200"}>
+                          {dev.is_ssd ? "YES (GC Alert)" : "NO"}
+                        </span>
+                      </div>
                       <div>
                         HPA/DCO:{" "}
                         {dev.hpa_detected || dev.dco_detected ? (
                           <span className="text-amber-400 font-bold">DETECTED</span>
                         ) : (
-                          "None"
+                          <span className="text-slate-200">None</span>
                         )}
                       </div>
                     </div>
@@ -424,6 +554,7 @@ export default function App() {
                               setAuthReason("");
                               setAuthToken("");
                               setAuthError(null);
+                              setTokenCopied(false);
                             }}
                             className="px-3 py-1.5 rounded bg-red-900/70 hover:bg-red-800 border border-red-500/60 text-red-100 text-xs font-semibold flex items-center gap-1.5"
                           >
@@ -435,7 +566,7 @@ export default function App() {
                           type="button"
                           onClick={async () => {
                             await forensicsApi.inspectWriteAttempt(dev.device_id);
-                            await refreshAll();
+                            await refreshAll(false);
                           }}
                           className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
                         >
@@ -666,7 +797,7 @@ export default function App() {
         )}
       </main>
 
-      {/* Double-Confirmation Modal for Authorized Destination RW */}
+      {/* Guided 2-Step Double-Confirmation Modal for Authorized Destination RW */}
       {authDevice && (
         <div
           className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50"
@@ -675,34 +806,98 @@ export default function App() {
         >
           <div className="max-w-lg w-full rounded-xl bg-slate-900 border border-red-500/70 p-5 space-y-4">
             <h3 className="text-base font-bold text-red-300">{t.modalAuthTitle}</h3>
+
+            {/* Target Device Verification Box */}
+            <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-xs space-y-1">
+              <div className="text-slate-400 uppercase font-semibold text-[10px] tracking-wider">
+                {t.modalTargetDeviceLabel}
+              </div>
+              <div className="text-white font-bold text-sm">{authDevice.model}</div>
+              <div className="font-mono text-slate-300">
+                {authDevice.vendor ? `${authDevice.vendor} · ` : ""}
+                {authDevice.device_id} · {authDevice.bus_type} · {formatBytes(authDevice.size_bytes)} · SN:{" "}
+                {authDevice.serial}
+              </div>
+            </div>
+
             <p className="text-xs text-red-100 bg-red-950/60 border border-red-500/40 p-3 rounded">
               {t.modalAuthWarning}
             </p>
-            <div className="space-y-2">
-              <label className="block text-xs font-semibold text-slate-300">
-                {t.modalReasonLabel}
+
+            {/* Step 1: Forensic Justification */}
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-200">
+                {t.modalStep1Title}
                 <input
                   type="text"
                   value={authReason}
                   onChange={(e) => setAuthReason(e.target.value)}
-                  placeholder="Ej: Disco destino limpio para imagen forense EXP-2026-0001"
-                  className="mt-1 w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-xs text-white"
+                  placeholder={t.modalReasonPlaceholder}
+                  className="mt-1.5 w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-xs text-white focus:border-emerald-400 focus:outline-none"
                 />
               </label>
-              <label className="block text-xs font-semibold text-slate-300">
-                {t.modalTokenLabel}:{" "}
-                <code className="text-amber-300">AUTHORIZE-RW-{authDevice.device_id}</code>
-                <input
-                  type="text"
-                  value={authToken}
-                  onChange={(e) => setAuthToken(e.target.value)}
-                  placeholder={`AUTHORIZE-RW-${authDevice.device_id}`}
-                  className="mt-1 w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-white"
-                />
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setAuthReason(t.modalQuickTemplateValue)}
+                  className="text-sky-400 hover:text-sky-300 underline text-left"
+                >
+                  {t.modalQuickTemplateBtn}
+                </button>
+                <span className={isReasonValid ? "text-emerald-400 font-semibold" : "text-amber-300"}>
+                  {isReasonValid
+                    ? `✓ ${t.modalStep1Valid}`
+                    : `${Math.max(0, 8 - authReason.trim().length)} ${t.modalStep1Remaining}`}
+                </span>
+              </div>
             </div>
+
+            {/* Step 2: Guided Confirmation Code */}
+            <div className="space-y-2 pt-2 border-t border-slate-800">
+              <div className="text-xs font-bold text-slate-200">{t.modalStep2Title}</div>
+              <p className="text-xs text-slate-400 leading-relaxed">{t.modalStep2Instruction}</p>
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-950 border border-amber-500/40 px-3 py-2">
+                <code className="text-sm font-mono font-bold text-amber-300 select-all">
+                  {expectedAuthToken}
+                </code>
+                <button
+                  type="button"
+                  onClick={handleCopyToken}
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1.5 shrink-0"
+                >
+                  {tokenCopied ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
+                      <span className="text-emerald-300">{t.modalTokenCopied}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>{t.modalCopyToken}</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <input
+                type="text"
+                value={authToken}
+                onChange={(e) => setAuthToken(e.target.value)}
+                placeholder={t.modalTokenPlaceholder}
+                aria-label={t.modalStep2Title}
+                className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:border-amber-400 focus:outline-none"
+              />
+              <div
+                className={`text-[11px] font-semibold ${
+                  isTokenMatched ? "text-emerald-400" : "text-slate-400"
+                }`}
+              >
+                {isTokenMatched ? `✓ ${t.modalTokenMatched}` : t.modalTokenMismatch}
+              </div>
+            </div>
+
             {authError && <p className="text-xs text-red-400 font-semibold">{authError}</p>}
-            <div className="flex justify-end gap-2">
+
+            <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => setAuthDevice(null)}
@@ -712,8 +907,13 @@ export default function App() {
               </button>
               <button
                 type="button"
+                disabled={!canConfirmAuth}
                 onClick={handleConfirmAuthorize}
-                className="px-4 py-2 rounded bg-red-600 hover:bg-red-500 text-white text-xs font-bold"
+                className={`px-4 py-2 rounded text-xs font-bold transition-colors ${
+                  canConfirmAuth
+                    ? "bg-red-600 hover:bg-red-500 text-white cursor-pointer"
+                    : "bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed"
+                }`}
               >
                 {t.modalConfirm}
               </button>

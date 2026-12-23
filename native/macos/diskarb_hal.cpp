@@ -94,6 +94,20 @@ extern "C" int aegis_hal_enumerate_devices(
                 CFDictionaryRef desc = DADiskCopyDescription(disk);
                 if (desc) {
                     d.bus_type = detect_bus_type(desc);
+                    CFStringRef vendor = static_cast<CFStringRef>(
+                        CFDictionaryGetValue(desc, kDADiskDescriptionDeviceVendorKey)
+                    );
+                    std::string vendor_str = cfstring_to_std(vendor);
+                    if (!vendor_str.empty()) {
+                        copy_cstr(d.vendor, sizeof(d.vendor), vendor_str);
+                    }
+                    CFStringRef rev = static_cast<CFStringRef>(
+                        CFDictionaryGetValue(desc, kDADiskDescriptionDeviceRevisionKey)
+                    );
+                    std::string rev_str = cfstring_to_std(rev);
+                    if (!rev_str.empty()) {
+                        copy_cstr(d.firmware_revision, sizeof(d.firmware_revision), rev_str);
+                    }
                     CFStringRef model = static_cast<CFStringRef>(
                         CFDictionaryGetValue(desc, kDADiskDescriptionDeviceModelKey)
                     );

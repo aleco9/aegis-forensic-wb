@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>org.aegisforensics.wb</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/aegis-daemon</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>AEGIS_BIND_ADDR</key>
+        <string>127.0.0.1:17420</string>
+        <key>AEGIS_DATA_DIR</key>
+        <string>/var/db/aegis-forensic-wb</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/var/log/aegis-forensic-wb.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/aegis-forensic-wb.err.log</string>
+</dict>
+</plist>

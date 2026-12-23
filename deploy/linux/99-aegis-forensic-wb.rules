@@ -1,0 +1,7 @@
+# Aegis Forensic Write Blocker — Linux udev Read-Only Enforcement Rule
+# Automatically marks newly attached USB/SATA/NVMe external block devices read-only at kernel block layer.
+# Install to: /etc/udev/rules.d/99-aegis-forensic-wb.rules && udevadm control --reload-rules
+
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_BUS}=="usb", ATTR{ro}="1", RUN+="/sbin/blockdev --setro /dev/%k"
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd[b-z]", ENV{ID_BUS}=="ata", ATTR{ro}="1", RUN+="/sbin/blockdev --setro /dev/%k"
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="nvme[1-9]n*", ATTR{ro}="1", RUN+="/sbin/blockdev --setro /dev/%k"

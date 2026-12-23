@@ -1,0 +1,57 @@
+# Private workspace agent bindings (NEVER commit)
+.agents/
+
+# Rust / Cargo
+target/
+**/*.rs.bk
+Cargo.lock
+
+# C / C++ / CMake
+build/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Node / Frontend / Tauri
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+*.log
+npm-debug.log*
+
+# Python / uv
+python-forensics/.venv/
+python-forensics/__pycache__/
+python-forensics/.pytest_cache/
+python-forensics/.ruff_cache/
+python-forensics/dist/
+python-forensics/build/
+python-forensics/*.egg-info/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Forensic test artifacts / runtime state
+*.img
+*.raw
+*.dd
+*.e01
+audit_ledger*.jsonl
+trusted_devices*.json
+artifacts/
+reports_out/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

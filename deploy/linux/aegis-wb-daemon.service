@@ -1,0 +1,21 @@
+[Unit]
+Description=Aegis Forensic Write Blocker Local Control Plane Daemon
+Documentation=https://github.com/aleco9/aegis-forensic-wb
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/aegis-daemon
+Environment=AEGIS_BIND_ADDR=127.0.0.1:17420
+Environment=AEGIS_DATA_DIR=/var/lib/aegis-forensic-wb
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/aegis-forensic-wb
+CapabilityBoundingSet=CAP_SYS_ADMIN
+AmbientCapabilities=CAP_SYS_ADMIN
+
+[Install]
+WantedBy=multi-user.target

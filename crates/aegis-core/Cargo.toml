@@ -1,0 +1,22 @@
+[package]
+name = "aegis-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hexagonal DFIR core engine for Aegis Forensic Write Blocker"
+
+[dependencies]
+aegis-hal-ffi = { path = "../aegis-hal-ffi" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+md-5.workspace = true
+sha1.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

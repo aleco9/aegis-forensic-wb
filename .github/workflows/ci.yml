@@ -1,0 +1,100 @@
+name: CI Multi-OS Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build & Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri & udev system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libudev-dev \
+            pkg-config \
+            cmake
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python 3.12 & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build & Test C/C++20 Native HAL & KMDF Policy (CMake + CTest)
+        run: |
+          cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/native --config Release
+          ctest --test-dir build/native --output-on-failure -C Release
+
+      - name: Frontend Lint, Typecheck, Unit Tests & Build (desktop/)
+        working-directory: desktop
+        run: |
+          npm install
+          npm run typecheck
+          npm run lint
+          npm test
+          npm run build
+
+      - name: Rust Format, Clippy & Workspace Tests (including desktop/src-tauri)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo build --release -p aegis-cli
+
+      - name: Python Ruff, NIST CFTT E2E Harness & Court-Ready PDF/DOCX Reports
+        working-directory: python-forensics
+        run: |
+          uv sync --dev
+          uv run ruff check .
+          uv run pytest -v
+
+      - name: Generate Court-Ready Daubert & Audit Artifacts + SBOM
+        shell: bash
+        run: |
+          mkdir -p artifacts/reports artifacts/sbom
+          BIN="./target/release/aegis-wb"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then BIN="./target/release/aegis-wb.exe"; fi
+          "$BIN" --data-dir artifacts/data validate-daubert --out artifacts/reports/daubert_report.json
+          "$BIN" --data-dir artifacts/data export-log --out artifacts/reports/audit_log.json
+          cd python-forensics
+          uv run aegis-report --kind daubert --input ../artifacts/reports/daubert_report.json --out-dir ../artifacts/reports --lang es
+          uv run aegis-report --kind audit --input ../artifacts/reports/audit_log.json --out-dir ../artifacts/reports --lang es
+          cd ..
+          cargo metadata --format-version 1 --no-deps > artifacts/sbom/cargo-sbom.json
+
+      - name: Upload Forensic Reports & SBOM Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-forensic-artifacts-${{ matrix.os }}
+          path: artifacts/

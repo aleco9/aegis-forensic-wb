@@ -1,0 +1,36 @@
+[project]
+name = "aegis-forensics-reports"
+version = "0.1.0"
+description = "Court-ready PDF/DOCX forensic report generators & NIST CFTT E2E harness for Aegis Forensic Write Blocker"
+requires-python = ">=3.11"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = [
+    "reportlab>=4.2.5",
+    "python-docx>=1.1.2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.4",
+    "ruff>=0.8.4",
+]
+
+[project.scripts]
+aegis-report = "aegis_forensics_reports.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aegis_forensics_reports"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

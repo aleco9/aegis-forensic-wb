@@ -1,0 +1,45 @@
+;
+; Aegis Forensic Write Blocker - Windows KMDF UpperDisk Filter Driver INF
+; Target Class: DiskDrive {4d36e967-e325-11ce-bfc1-08002be10318}
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = DiskDrive
+ClassGuid   = {4d36e967-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = 12/23/2026,0.1.0.0
+CatalogFile = aegis_diskflt.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+aegis_diskflt.sys = 1,,
+
+[DefaultInstall.NTamd64]
+CopyFiles = @aegis_diskflt.sys
+AddReg    = AegisDiskFlt_AddReg
+
+[DefaultInstall.NTamd64.Services]
+AddService = aegis_diskflt, , AegisDiskFlt_Service_Inst
+
+[AegisDiskFlt_AddReg]
+HKLM, System\CurrentControlSet\Control\Class\{4d36e967-e325-11ce-bfc1-08002be10318}, UpperFilters, 0x00010008, aegis_diskflt
+
+[AegisDiskFlt_Service_Inst]
+DisplayName    = %ServiceName%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 0 ; SERVICE_BOOT_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\aegis_diskflt.sys
+LoadOrderGroup = Filter
+
+[Strings]
+ManufacturerName = "Aegis Forensics Project"
+DiskName         = "Aegis Forensic Write Blocker Driver Disk"
+ServiceName      = "Aegis Forensic UpperDisk Write-Block Filter"

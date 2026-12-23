@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aegis-hal-ffi",
+    "crates/aegis-core",
+    "crates/aegis-daemon",
+    "crates/aegis-cli",
+    "desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sha2 = "0.10"
+blake3 = "1.5"
+md-5 = "0.10"
+sha1 = "0.10"
+hex = "0.4"
+tokio = { version = "1.42", features = ["full"] }
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+tempfile = "3.14"

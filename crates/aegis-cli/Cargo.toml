@@ -1,0 +1,15 @@
+[package]
+name = "aegis-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Forensic CLI (aegis-wb) for Aegis Forensic Write Blocker"
+
+[[bin]]
+name = "aegis-wb"
+path = "src/main.rs"
+
+[dependencies]
+aegis-core = { path = "../aegis-core" }
+clap.workspace = true
+serde_json.workspace = true

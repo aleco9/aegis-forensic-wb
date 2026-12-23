@@ -1,0 +1,47 @@
+name: Release Artifacts
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-cli:
+    name: Build Release Binaries (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: aegis-wb-linux-x86_64
+          - os: macos-latest
+            asset: aegis-wb-macos-arm64
+          - os: windows-latest
+            asset: aegis-wb-windows-x86_64.exe
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release CLI & Daemon
+        run: cargo build --release -p aegis-cli -p aegis-daemon
+
+      - name: Package release artifact
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            cp target/release/aegis-wb.exe dist/${{ matrix.asset }}
+          else
+            cp target/release/aegis-wb dist/${{ matrix.asset }}
+          fi
+          sha256sum dist/${{ matrix.asset }} > dist/${{ matrix.asset }}.sha256
+
+      - name: Upload Release Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

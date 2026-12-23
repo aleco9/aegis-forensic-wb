@@ -1,0 +1,12 @@
+[package]
+name = "aegis-hal-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe Rust FFI bridge to Aegis C++20 NIST CFTT Command Classifier and OS Storage HAL"
+
+[dependencies]
+serde.workspace = true
+
+[build-dependencies]
+cc = "1.2"

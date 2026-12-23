@@ -161,6 +161,11 @@ impl AuditLedgerPort for HashChainAuditLedger {
         entry.entry_hash = compute_entry_hash(&entry);
 
         if let Some(ref p) = self.path {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
             let mut file = OpenOptions::new().create(true).append(true).open(p)?;
             writeln!(file, "{}", serde_json::to_string(&entry)?)?;
         }

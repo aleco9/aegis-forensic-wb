@@ -21,6 +21,7 @@ import type {
   EngineStatus,
   ExaminerProfile,
   MultiHashDigest,
+  RawAcquisitionReport,
   StorageDevice,
 } from "./types/forensics";
 
@@ -46,6 +47,10 @@ export default function App() {
   const [daubertReport, setDaubertReport] = useState<DaubertValidationReport | null>(null);
   const [hashTarget, setHashTarget] = useState("/tmp/aegis/virt_usb_evidence.img");
   const [hashDigest, setHashDigest] = useState<MultiHashDigest | null>(null);
+  const [rawSource, setRawSource] = useState("/tmp/aegis/virt_usb_evidence.img");
+  const [rawDestination, setRawDestination] = useState("/tmp/aegis/acquired_evidence.dd");
+  const [rawSectorSize, setRawSectorSize] = useState(512);
+  const [rawReport, setRawReport] = useState<RawAcquisitionReport | null>(null);
   const [nowClock, setNowClock] = useState(() => new Date());
   const [bannerError, setBannerError] = useState<string | null>(null);
 
@@ -95,13 +100,21 @@ export default function App() {
 
   const handleToggleAutoBlock = async () => {
     if (!status) return;
-    await forensicsApi.setAutoBlock(!status.auto_block_new_devices);
-    await refreshAll();
+    try {
+      await forensicsApi.setAutoBlock(!status.auto_block_new_devices);
+      await refreshAll();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleEmergencyBlockAll = async () => {
-    await forensicsApi.blockAllExternal();
-    await refreshAll();
+    try {
+      await forensicsApi.blockAllExternal();
+      await refreshAll();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleBlockDevice = async (deviceId: string) => {
@@ -128,20 +141,43 @@ export default function App() {
   };
 
   const handleRunDaubert = async () => {
-    const rep = await forensicsApi.runDaubertValidation();
-    setDaubertReport(rep);
-    await refreshAll();
+    try {
+      const rep = await forensicsApi.runDaubertValidation();
+      setDaubertReport(rep);
+      await refreshAll();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleComputeHash = async () => {
-    const digest = await forensicsApi.hashFile(hashTarget);
-    setHashDigest(digest);
+    try {
+      setBannerError(null);
+      const digest = await forensicsApi.hashFile(hashTarget);
+      setHashDigest(digest);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleAcquireRaw = async () => {
+    try {
+      setBannerError(null);
+      const report = await forensicsApi.acquireRaw(rawSource, rawDestination, rawSectorSize);
+      setRawReport(report);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleSaveExaminer = async () => {
-    await forensicsApi.setExaminer({ ...examinerForm, language: lang });
-    setShowExaminerModal(false);
-    await refreshAll();
+    try {
+      await forensicsApi.setExaminer({ ...examinerForm, language: lang });
+      setShowExaminerModal(false);
+      await refreshAll();
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleExportJson = (filename: string, payload: unknown) => {
@@ -576,6 +612,56 @@ export default function App() {
                 <div className="text-slate-300">SHA-1  : {hashDigest.sha1}</div>
               </div>
             )}
+
+            <div className="pt-4 border-t border-slate-800 space-y-3">
+              <h3 className="text-sm font-bold text-slate-200">{t.acquireRawBtn}</h3>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  value={rawSource}
+                  onChange={(e) => setRawSource(e.target.value)}
+                  aria-label="Raw Source Path"
+                  className="px-3 py-2 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-white"
+                />
+                <input
+                  type="text"
+                  value={rawDestination}
+                  onChange={(e) => setRawDestination(e.target.value)}
+                  aria-label="Raw Destination Path"
+                  className="px-3 py-2 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-white"
+                />
+                <div className="flex gap-2">
+                  <input
+                    type="number"
+                    min={512}
+                    step={512}
+                    value={rawSectorSize}
+                    onChange={(e) => setRawSectorSize(Number(e.target.value) || 512)}
+                    aria-label="Sector Size"
+                    className="w-24 px-3 py-2 rounded bg-slate-900 border border-slate-700 text-xs font-mono text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAcquireRaw}
+                    className="flex-1 px-4 py-2 rounded bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold"
+                  >
+                    {t.acquireRawBtn}
+                  </button>
+                </div>
+              </div>
+
+              {rawReport && (
+                <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4 font-mono text-xs space-y-1.5">
+                  <div className={rawReport.verified_match ? "text-emerald-300 font-bold" : "text-red-400 font-bold"}>
+                    VERIFIED MATCH: {rawReport.verified_match ? "PASS (100%)" : "FAIL"} · Sectors:{" "}
+                    {rawReport.total_sectors} · Bad Sectors: {rawReport.bad_sectors.length}
+                  </div>
+                  <div>Bytes Copied: {rawReport.bytes_copied}</div>
+                  <div className="text-emerald-300">SHA-256: {rawReport.source_hashes.sha256}</div>
+                  <div className="text-sky-300">BLAKE3 : {rawReport.source_hashes.blake3}</div>
+                </div>
+              )}
+            </div>
           </section>
         )}
       </main>

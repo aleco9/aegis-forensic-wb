@@ -234,3 +234,17 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hex_and_decimal_opcodes_safely() {
+        assert_eq!(parse_u8_hex_or_dec("0x2A").unwrap(), 0x2A);
+        assert_eq!(parse_u8_hex_or_dec("0X09").unwrap(), 0x09);
+        assert_eq!(parse_u8_hex_or_dec("42").unwrap(), 42);
+        assert!(parse_u8_hex_or_dec("0xZZ").is_err());
+        assert!(parse_u8_hex_or_dec("256").is_err());
+    }
+}

@@ -80,6 +80,25 @@ export interface MultiHashDigest {
   timestamp: DualTimestamp;
 }
 
+export interface SectorIoError {
+  sector_index: number;
+  byte_offset: number;
+  error_message: string;
+  zero_filled: boolean;
+}
+
+export interface RawAcquisitionReport {
+  source_path: string;
+  destination_path: string;
+  sector_size: number;
+  total_sectors: number;
+  bytes_copied: number;
+  bad_sectors: SectorIoError[];
+  source_hashes: MultiHashDigest;
+  verified_match: boolean;
+  timestamp: DualTimestamp;
+}
+
 export interface DaubertStageResult {
   stage_number: number;
   stage_name_es: string;

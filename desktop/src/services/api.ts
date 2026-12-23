@@ -4,6 +4,7 @@ import type {
   EngineStatus,
   ExaminerProfile,
   MultiHashDigest,
+  RawAcquisitionReport,
   StorageDevice,
 } from "../types/forensics";
 
@@ -328,6 +329,42 @@ export const forensicsApi = {
       sha1: "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3",
       elapsed_ms: 2,
       timestamp: { utc: new Date().toISOString(), local: new Date().toLocaleString() },
+    };
+  },
+
+  async acquireRaw(
+    source: string,
+    destination: string,
+    sectorSize = 512
+  ): Promise<RawAcquisitionReport> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RawAcquisitionReport>("acquire_raw", {
+        source,
+        destination,
+        sectorSize,
+      });
+    }
+    const ts = { utc: new Date().toISOString(), local: new Date().toLocaleString() };
+    const sourceHashes: MultiHashDigest = {
+      target_path: source,
+      bytes_processed: 262144,
+      sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      blake3: "ea8f163db38682925e4491c5e58d4bb3506ef8c14eb78a86e908c5624a67200f",
+      md5: "098f6bcd4621d373cade4e832627b4f6",
+      sha1: "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3",
+      elapsed_ms: 3,
+      timestamp: ts,
+    };
+    return {
+      source_path: source,
+      destination_path: destination,
+      sector_size: sectorSize,
+      total_sectors: Math.ceil(262144 / (sectorSize || 512)),
+      bytes_copied: 262144,
+      bad_sectors: [],
+      source_hashes: sourceHashes,
+      verified_match: true,
+      timestamp: ts,
     };
   },
 };

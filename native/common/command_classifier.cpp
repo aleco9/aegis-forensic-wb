@@ -180,11 +180,20 @@ void classify_ata(uint8_t opcode, uint8_t sub_opcode, AegisCommandClassification
                 "NIST-CFTT-SWB-ATA-RO-01");
             return;
         case 0xB0:
-            fill_result(out, AEGIS_PROTO_ATA, opcode, sub_opcode, AEGIS_VERDICT_ALLOW,
-                "SMART READ", "READ_ONLY_QUERY",
-                "Permitido: Lectura de telemetria SMART sin escritura en sectores de usuario.",
-                "Allowed: Read-only ATA SMART telemetry inspection.",
-                "NIST-CFTT-SWB-ATA-RO-02");
+            if (sub_opcode == 0x00 || sub_opcode == 0xD0 || sub_opcode == 0xD1 ||
+                sub_opcode == 0xD5 || sub_opcode == 0xDA) {
+                fill_result(out, AEGIS_PROTO_ATA, opcode, sub_opcode, AEGIS_VERDICT_ALLOW,
+                    "SMART READ", "READ_ONLY_QUERY",
+                    "Permitido: Lectura de telemetria SMART sin escritura en sectores de usuario.",
+                    "Allowed: Read-only ATA SMART telemetry inspection.",
+                    "NIST-CFTT-SWB-ATA-RO-02");
+            } else {
+                fill_result(out, AEGIS_PROTO_ATA, opcode, sub_opcode, AEGIS_VERDICT_BLOCK_WRITE,
+                    "SMART MUTATING SUBCOMMAND", "CONFIG_MUTATION",
+                    "BLOQUEADO: Subcomando ATA SMART mutante (escritura de log/autoprueba/habilitacion) rechazado.",
+                    "BLOCKED: Mutating ATA SMART subcommand (write log/offline test/enable-disable) refused.",
+                    "NIST-CFTT-SWB-ATA-CFG-01");
+            }
             return;
         case 0xF8:
         case 0x27:

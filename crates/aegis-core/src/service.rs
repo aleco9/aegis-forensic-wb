@@ -65,6 +65,14 @@ impl AegisForensicEngine {
             true,
         );
         let _ = virtual_adapter.register_virtual_disk(
+            "virt-sata-01",
+            virtual_workdir.join("virt_sata_evidence.img"),
+            BusType::Sata,
+            256 * 1024,
+            false,
+            true,
+        );
+        let _ = virtual_adapter.register_virtual_disk(
             "virt-nvme-01",
             virtual_workdir.join("virt_nvme_evidence.img"),
             BusType::Nvme,
@@ -230,6 +238,37 @@ impl AegisForensicEngine {
             .into_iter()
             .find(|d| d.device_id == device_id || d.device_path == device_id)
             .ok_or_else(|| AegisError::DeviceNotFound(device_id.to_string()))?;
+        let ex = self.examiner();
+        self.audit_ledger.record(AuditEntryInput {
+            event_type: "DEVICE_WRITE_BLOCKED".to_string(),
+            device_id: updated.device_id.clone(),
+            protocol: None,
+            opcode_hex: None,
+            verdict: None,
+            summary_es: format!(
+                "Bloqueo de escritura activado en dispositivo fisico {}",
+                updated.device_id
+            ),
+            summary_en: format!(
+                "Write-block enforced on physical device {}",
+                updated.device_id
+            ),
+            examiner: ex.examiner_name,
+            case_number: ex.case_number,
+        })?;
+        self.event_bus.publish(
+            "DEVICE_WRITE_BLOCKED",
+            &updated.device_id,
+            &format!(
+                "Dispositivo fisico {} protegido en modo Solo Lectura.",
+                updated.device_id
+            ),
+            &format!(
+                "Physical device {} protected in Read-Only mode.",
+                updated.device_id
+            ),
+            "SUCCESS",
+        );
         Ok(updated)
     }
 
@@ -287,6 +326,37 @@ impl AegisForensicEngine {
             confirmation_token,
         )?;
         self.os_adapter.set_write_blocked(device_id, false)?;
+        let ex = self.examiner();
+        self.audit_ledger.record(AuditEntryInput {
+            event_type: "DESTINATION_AUTHORIZED_RW".to_string(),
+            device_id: dev.device_id.clone(),
+            protocol: None,
+            opcode_hex: None,
+            verdict: None,
+            summary_es: format!(
+                "ALERTA: Dispositivo fisico {} autorizado como destino Lectura/Escritura. Motivo: {}",
+                dev.device_id, justification
+            ),
+            summary_en: format!(
+                "ALERT: Physical device {} authorized as Read/Write destination. Reason: {}",
+                dev.device_id, justification
+            ),
+            examiner: ex.examiner_name,
+            case_number: ex.case_number,
+        })?;
+        self.event_bus.publish(
+            "DESTINATION_AUTHORIZED_RW",
+            &dev.device_id,
+            &format!(
+                "Destino Lectura/Escritura autorizado en dispositivo fisico {}.",
+                dev.device_id
+            ),
+            &format!(
+                "Read/Write destination authorized on physical device {}.",
+                dev.device_id
+            ),
+            "WARNING",
+        );
         Ok(dev)
     }
 

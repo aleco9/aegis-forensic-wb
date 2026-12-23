@@ -17,8 +17,11 @@ describe("Aegis Forensic Write Blocker Console", () => {
     });
   });
 
-  it("toggles between Spanish and English cleanly", () => {
+  it("toggles between Spanish and English cleanly", async () => {
     render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Aegis Virtual USB Witness Media/i)).toBeInTheDocument();
+    });
     const toggleBtn = screen.getByLabelText("Toggle Language");
     fireEvent.click(toggleBtn);
     expect(screen.getByText("Auto-Block New Devices")).toBeInTheDocument();
@@ -44,6 +47,9 @@ describe("Aegis Forensic Write Blocker Console", () => {
 
   it("executes 3-stage Daubert validation wizard", async () => {
     render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Aegis Virtual USB Witness Media/i)).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByText("Validación Daubert / NIST CFTT"));
     fireEvent.click(screen.getByText("Ejecutar Validación Empírica (Medio Testigo Virtual)"));
 
@@ -51,6 +57,23 @@ describe("Aegis Forensic Write Blocker Console", () => {
       expect(
         screen.getByText(/VALIDACIÓN APROBADA — INTEGRIDAD BIT-A-BIT 100%/i)
       ).toBeInTheDocument();
+    });
+  });
+
+  it("computes multi-hash and acquires raw bitstream image in Tab 4", async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(/Aegis Virtual USB Witness Media/i)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByText("Multi-Hash e Imagen Raw"));
+    fireEvent.click(screen.getByText("Calcular Multi-Hash"));
+    await waitFor(() => {
+      expect(screen.getByText(/9f86d081884c7d659a2feaa0c55ad015/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Adquirir Imagen Raw (Solo Lectura)" }));
+    await waitFor(() => {
+      expect(screen.getByText(/VERIFIED MATCH: PASS \(100%\)/i)).toBeInTheDocument();
     });
   });
 });

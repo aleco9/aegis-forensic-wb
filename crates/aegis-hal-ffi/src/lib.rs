@@ -48,6 +48,14 @@ struct CAegisDeviceDescriptor {
     bus_type: u8,
     size_bytes: u64,
     sector_size: u32,
+    physical_sector_size: u32,
+    sector_alignment: [c_char; 16],
+    partition_style: [c_char; 16],
+    partition_count: u32,
+    partitions_summary: [c_char; 256],
+    bridge_type: [c_char; 64],
+    hpa_dco_status: [c_char; 32],
+    kernel_filter_active: u8,
     is_read_only: u8,
     is_boot_disk: u8,
     is_ssd: u8,
@@ -69,6 +77,14 @@ impl Default for CAegisDeviceDescriptor {
             bus_type: 0,
             size_bytes: 0,
             sector_size: 512,
+            physical_sector_size: 512,
+            sector_alignment: [0; 16],
+            partition_style: [0; 16],
+            partition_count: 0,
+            partitions_summary: [0; 256],
+            bridge_type: [0; 64],
+            hpa_dco_status: [0; 32],
+            kernel_filter_active: 0,
             is_read_only: 0,
             is_boot_disk: 0,
             is_ssd: 0,
@@ -76,6 +92,82 @@ impl Default for CAegisDeviceDescriptor {
             dco_detected: 0,
             smart_supported: 0,
             mount_point: [0; 256],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+struct CAegisDriverHealth {
+    platform: [c_char; 32],
+    driver_name: [c_char; 64],
+    driver_mode: [c_char; 64],
+    abi_version: [c_char; 32],
+    os_version: [c_char; 128],
+    kernel_protection_active: u8,
+}
+
+impl Default for CAegisDriverHealth {
+    fn default() -> Self {
+        Self {
+            platform: [0; 32],
+            driver_name: [0; 64],
+            driver_mode: [0; 64],
+            abi_version: [0; 32],
+            os_version: [0; 128],
+            kernel_protection_active: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+struct CAegisSelfTestResult {
+    passed: u8,
+    os_read_only_verified: u8,
+    write_probe_refused: u8,
+    lba0_read_verified: u8,
+    os_error_code: u32,
+    lba0_hex_preview: [c_char; 32],
+    detail_es: [c_char; 256],
+    detail_en: [c_char; 256],
+}
+
+impl Default for CAegisSelfTestResult {
+    fn default() -> Self {
+        Self {
+            passed: 0,
+            os_read_only_verified: 0,
+            write_probe_refused: 0,
+            lba0_read_verified: 0,
+            os_error_code: 0,
+            lba0_hex_preview: [0; 32],
+            detail_es: [0; 256],
+            detail_en: [0; 256],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+struct CAegisSmartSnapshot {
+    available: u8,
+    predict_failure: u8,
+    temperature_celsius: i32,
+    health_status: [c_char; 32],
+    detail_es: [c_char; 256],
+    detail_en: [c_char; 256],
+}
+
+impl Default for CAegisSmartSnapshot {
+    fn default() -> Self {
+        Self {
+            available: 0,
+            predict_failure: 0,
+            temperature_celsius: -1,
+            health_status: [0; 32],
+            detail_es: [0; 256],
+            detail_en: [0; 256],
         }
     }
 }
@@ -104,6 +196,17 @@ extern "C" {
         err_buf: *mut c_char,
         err_buf_len: usize,
     ) -> c_int;
+
+    fn aegis_hal_get_driver_health(out: *mut CAegisDriverHealth) -> c_int;
+
+    fn aegis_hal_verify_write_block(
+        device_path: *const c_char,
+        out: *mut CAegisSelfTestResult,
+    ) -> c_int;
+
+    fn aegis_hal_read_smart(device_path: *const c_char, out: *mut CAegisSmartSnapshot) -> c_int;
+
+    fn aegis_hal_get_block_size_bytes(device_path: *const c_char, out_bytes: *mut u64) -> c_int;
 
     fn aegis_hal_platform_name() -> *const c_char;
 }
@@ -194,6 +297,14 @@ pub struct NativeDeviceDescriptor {
     pub bus_type: BusType,
     pub size_bytes: u64,
     pub sector_size: u32,
+    pub physical_sector_size: u32,
+    pub sector_alignment: String,
+    pub partition_style: String,
+    pub partition_count: u32,
+    pub partitions_summary: String,
+    pub bridge_type: String,
+    pub hpa_dco_status: String,
+    pub kernel_filter_active: bool,
     pub is_read_only: bool,
     pub is_boot_disk: bool,
     pub is_ssd: bool,
@@ -201,6 +312,38 @@ pub struct NativeDeviceDescriptor {
     pub dco_detected: bool,
     pub smart_supported: bool,
     pub mount_point: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriverHealth {
+    pub platform: String,
+    pub driver_name: String,
+    pub driver_mode: String,
+    pub abi_version: String,
+    pub os_version: String,
+    pub kernel_protection_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeSelfTestResult {
+    pub passed: bool,
+    pub os_read_only_verified: bool,
+    pub write_probe_refused: bool,
+    pub lba0_read_verified: bool,
+    pub os_error_code: u32,
+    pub lba0_hex_preview: String,
+    pub detail_es: String,
+    pub detail_en: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeSmartSnapshot {
+    pub available: bool,
+    pub predict_failure: bool,
+    pub temperature_celsius: Option<i32>,
+    pub health_status: String,
+    pub detail_es: String,
+    pub detail_en: String,
 }
 
 pub fn classify_command(
@@ -248,6 +391,14 @@ pub fn enumerate_native_devices(max_count: usize) -> Vec<NativeDeviceDescriptor>
             bus_type: BusType::from(raw.bus_type),
             size_bytes: raw.size_bytes,
             sector_size: raw.sector_size,
+            physical_sector_size: raw.physical_sector_size,
+            sector_alignment: c_buf_to_string(&raw.sector_alignment),
+            partition_style: c_buf_to_string(&raw.partition_style),
+            partition_count: raw.partition_count,
+            partitions_summary: c_buf_to_string(&raw.partitions_summary),
+            bridge_type: c_buf_to_string(&raw.bridge_type),
+            hpa_dco_status: c_buf_to_string(&raw.hpa_dco_status),
+            kernel_filter_active: raw.kernel_filter_active != 0,
             is_read_only: raw.is_read_only != 0,
             is_boot_disk: raw.is_boot_disk != 0,
             is_ssd: raw.is_ssd != 0,
@@ -296,6 +447,74 @@ pub fn set_native_read_only(device_path: &str, enable_ro: bool) -> Result<(), St
     }
 }
 
+pub fn get_driver_health() -> DriverHealth {
+    let mut raw = CAegisDriverHealth::default();
+    unsafe {
+        aegis_hal_get_driver_health(&mut raw);
+    }
+    DriverHealth {
+        platform: c_buf_to_string(&raw.platform),
+        driver_name: c_buf_to_string(&raw.driver_name),
+        driver_mode: c_buf_to_string(&raw.driver_mode),
+        abi_version: c_buf_to_string(&raw.abi_version),
+        os_version: c_buf_to_string(&raw.os_version),
+        kernel_protection_active: raw.kernel_protection_active != 0,
+    }
+}
+
+pub fn verify_native_write_block(device_path: &str) -> Result<NativeSelfTestResult, String> {
+    let c_path = CString::new(device_path).map_err(|e| e.to_string())?;
+    let mut raw = CAegisSelfTestResult::default();
+    let rc = unsafe { aegis_hal_verify_write_block(c_path.as_ptr(), &mut raw) };
+    if rc == 0 {
+        Ok(NativeSelfTestResult {
+            passed: raw.passed != 0,
+            os_read_only_verified: raw.os_read_only_verified != 0,
+            write_probe_refused: raw.write_probe_refused != 0,
+            lba0_read_verified: raw.lba0_read_verified != 0,
+            os_error_code: raw.os_error_code,
+            lba0_hex_preview: c_buf_to_string(&raw.lba0_hex_preview),
+            detail_es: c_buf_to_string(&raw.detail_es),
+            detail_en: c_buf_to_string(&raw.detail_en),
+        })
+    } else {
+        Err(c_buf_to_string(&raw.detail_en))
+    }
+}
+
+pub fn read_native_smart(device_path: &str) -> Result<NativeSmartSnapshot, String> {
+    let c_path = CString::new(device_path).map_err(|e| e.to_string())?;
+    let mut raw = CAegisSmartSnapshot::default();
+    let rc = unsafe { aegis_hal_read_smart(c_path.as_ptr(), &mut raw) };
+    if rc == 0 {
+        Ok(NativeSmartSnapshot {
+            available: raw.available != 0,
+            predict_failure: raw.predict_failure != 0,
+            temperature_celsius: if raw.temperature_celsius >= 0 {
+                Some(raw.temperature_celsius)
+            } else {
+                None
+            },
+            health_status: c_buf_to_string(&raw.health_status),
+            detail_es: c_buf_to_string(&raw.detail_es),
+            detail_en: c_buf_to_string(&raw.detail_en),
+        })
+    } else {
+        Err(c_buf_to_string(&raw.detail_en))
+    }
+}
+
+pub fn get_native_block_size_bytes(device_path: &str) -> Option<u64> {
+    let c_path = CString::new(device_path).ok()?;
+    let mut bytes: u64 = 0;
+    let rc = unsafe { aegis_hal_get_block_size_bytes(c_path.as_ptr(), &mut bytes) };
+    if rc == 0 && bytes > 0 {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
 pub fn platform_name() -> String {
     unsafe { CStr::from_ptr(aegis_hal_platform_name()) }
         .to_string_lossy()
@@ -323,13 +542,23 @@ mod tests {
         let nvme_trim = classify_command(CommandProtocol::Nvme, 0x09, 0);
         assert_eq!(nvme_trim.verdict, CommandVerdict::BlockTrimUnmap);
 
+        let nvme_io_06 = classify_command(CommandProtocol::Nvme, 0x06, 0);
+        assert_eq!(nvme_io_06.verdict, CommandVerdict::BlockUnknownFailClosed);
+
+        let nvme_admin_06 = classify_command(CommandProtocol::Nvme, 0x06, 1);
+        assert_eq!(nvme_admin_06.verdict, CommandVerdict::Allow);
+
         let unknown = classify_command(CommandProtocol::Scsi, 0xFF, 0);
         assert_eq!(unknown.verdict, CommandVerdict::BlockUnknownFailClosed);
     }
 
     #[test]
-    fn ffi_reports_valid_platform() {
+    fn ffi_reports_valid_platform_and_driver_health() {
         let p = platform_name();
         assert!(matches!(p.as_str(), "macos" | "linux" | "windows"));
+        let h = get_driver_health();
+        assert_eq!(h.platform, p);
+        assert_eq!(h.abi_version, "1.1");
+        assert!(!h.driver_name.is_empty());
     }
 }

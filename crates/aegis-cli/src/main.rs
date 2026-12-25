@@ -61,6 +61,19 @@ enum Commands {
         justification: String,
         #[arg(long)]
         token: String,
+        /// Persist authorization by exact hardware identity (Serial|Bytes) across restarts
+        #[arg(long, default_value_t = false)]
+        remember: bool,
+    },
+    /// Run a strictly non-destructive live write-block self-test on a specific device
+    VerifyDevice {
+        #[arg(long)]
+        device_id: String,
+    },
+    /// Read passive SMART / Health telemetry for a device without mutating state
+    ReadSmart {
+        #[arg(long)]
+        device_id: String,
     },
     /// Inspect & classify a storage command (SCSI/ATA/NVMe) via NIST CFTT engine
     InspectCmd {
@@ -210,11 +223,32 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             device_id,
             justification,
             token,
+            remember,
         } => {
             let dev = engine
-                .authorize_destination(&device_id, &justification, &token)
+                .authorize_destination_with_persistence(
+                    &device_id,
+                    &justification,
+                    &token,
+                    remember,
+                )
                 .map_err(|e| e.to_string())?;
             println!("{}", serde_json::to_string_pretty(&dev).unwrap());
+        }
+        Commands::VerifyDevice { device_id } => {
+            let report = engine
+                .verify_device_write_block(&device_id)
+                .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            if !report.passed {
+                return Ok(ExitCode::from(1));
+            }
+        }
+        Commands::ReadSmart { device_id } => {
+            let smart = engine
+                .read_device_smart(&device_id)
+                .map_err(|e| e.to_string())?;
+            println!("{}", serde_json::to_string_pretty(&smart).unwrap());
         }
         Commands::InspectCmd {
             device_id,

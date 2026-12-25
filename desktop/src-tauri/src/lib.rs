@@ -1,7 +1,8 @@
 use aegis_core::crypto::{MultiHasher, RawBitstreamImager};
 use aegis_core::domain::{
     AuditEntry, CommandInspectionOutcome, CommandInspectionRequest, DaubertValidationReport,
-    ExaminerProfile, MultiHashDigest, RawAcquisitionReport, StorageDevice,
+    DeviceSelfTestReport, ExaminerProfile, MultiHashDigest, RawAcquisitionReport,
+    SmartHealthSnapshot, StorageDevice,
 };
 use aegis_core::{AegisForensicEngine, CommandProtocol, EngineStatus};
 use serde::{Deserialize, Serialize};
@@ -117,8 +118,14 @@ pub fn build_runtime_info(
 
 pub fn build_daemon_command(bin: &Path, daemon_addr: &str, daemon_data_dir: &Path) -> Command {
     let mut cmd = Command::new(bin);
+    let session_token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
     cmd.env("AEGIS_DATA_DIR", daemon_data_dir)
         .env("AEGIS_BIND_ADDR", daemon_addr)
+        .env("AEGIS_API_TOKEN", session_token)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -200,10 +207,38 @@ fn authorize_destination(
     device_id: String,
     justification: String,
     confirmation_token: String,
+    remember_policy: Option<bool>,
 ) -> Result<StorageDevice, String> {
     state
         .engine
-        .authorize_destination(&device_id, &justification, &confirmation_token)
+        .authorize_destination_with_persistence(
+            &device_id,
+            &justification,
+            &confirmation_token,
+            remember_policy.unwrap_or(false),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn verify_device_write_block(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<DeviceSelfTestReport, String> {
+    state
+        .engine
+        .verify_device_write_block(&device_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn read_device_smart(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<SmartHealthSnapshot, String> {
+    state
+        .engine
+        .read_device_smart(&device_id)
         .map_err(|e| e.to_string())
 }
 
@@ -355,6 +390,8 @@ pub fn run() {
             scan_devices,
             block_device,
             authorize_destination,
+            verify_device_write_block,
+            read_device_smart,
             block_all_external,
             set_auto_block,
             set_examiner,

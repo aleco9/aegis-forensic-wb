@@ -45,9 +45,31 @@ pub struct StorageDevice {
     #[serde(default)]
     pub firmware_revision: String,
     pub serial: String,
+    #[serde(default)]
+    pub hardware_identity: String,
+    #[serde(default)]
+    pub identity_persistable: bool,
+    #[serde(default)]
+    pub policy_remembered: bool,
     pub bus_type: BusType,
     pub size_bytes: u64,
     pub sector_size: u32,
+    #[serde(default)]
+    pub physical_sector_size: u32,
+    #[serde(default)]
+    pub sector_alignment: String,
+    #[serde(default)]
+    pub partition_style: String,
+    #[serde(default)]
+    pub partition_count: u32,
+    #[serde(default)]
+    pub partitions_summary: String,
+    #[serde(default)]
+    pub bridge_type: String,
+    #[serde(default)]
+    pub hpa_dco_status: String,
+    #[serde(default)]
+    pub kernel_filter_active: bool,
     pub state: DeviceProtectionState,
     pub is_boot_disk: bool,
     pub is_ssd: bool,
@@ -60,6 +82,54 @@ pub struct StorageDevice {
     #[serde(default)]
     pub enforcement_error: Option<String>,
     pub blocked_command_count: u64,
+}
+
+/// Computes a deterministic physical identity (`S:<serial>|<size_bytes>`) when the serial is
+/// unique and non-generic; otherwise marks the device as ephemeral-only to prevent collisions
+/// across generic USB card readers.
+pub fn compute_hardware_identity(serial: &str, size_bytes: u64, device_id: &str) -> (String, bool) {
+    let clean = serial.trim();
+    let lower = clean.to_ascii_lowercase();
+    let generic = clean.len() < 4
+        || size_bytes == 0
+        || lower == device_id.to_ascii_lowercase()
+        || lower == "00000000"
+        || lower == "unknown"
+        || lower == "none"
+        || lower.chars().all(|c| c == '0' || c == 'f' || c == ' ');
+    if generic {
+        (format!("EPHEMERAL:{}", device_id), false)
+    } else {
+        (format!("S:{}|{}", clean, size_bytes), true)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceSelfTestReport {
+    pub device_id: String,
+    pub hardware_identity: String,
+    pub is_virtual: bool,
+    pub passed: bool,
+    pub os_read_only_verified: bool,
+    pub write_probe_refused: bool,
+    pub lba0_read_verified: bool,
+    pub os_error_code: u32,
+    pub lba0_hex_preview: String,
+    pub detail_es: String,
+    pub detail_en: String,
+    pub timestamp: DualTimestamp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmartHealthSnapshot {
+    pub device_id: String,
+    pub available: bool,
+    pub predict_failure: bool,
+    pub temperature_celsius: Option<i32>,
+    pub health_status: String,
+    pub detail_es: String,
+    pub detail_en: String,
+    pub timestamp: DualTimestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

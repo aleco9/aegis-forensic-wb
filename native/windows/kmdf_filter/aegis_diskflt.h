@@ -30,6 +30,28 @@ extern "C" {
 #define AEGIS_IOCTL_DISK_CREATE_DISK                   0x0007C058U
 #define AEGIS_IOCTL_DISK_DELETE_DRIVE_LAYOUT           0x0007C100U
 
+/* Custom Aegis KMDF Control IOCTLs (ABI 1.1) */
+#define AEGIS_KMDF_ABI_VERSION                         0x00010001U
+#define AEGIS_KMDF_POLICY_MAGIC                        0x41454753U /* "AEGS" */
+#define AEGIS_IOCTL_FILTER_GET_STATUS                  0x00076280U
+#define AEGIS_IOCTL_FILTER_SET_POLICY                  0x0007E284U
+
+typedef struct AegisKmdfStatusPayload {
+    uint32_t abi_version;
+    uint8_t is_write_blocked;
+    uint8_t is_boot_disk;
+    uint16_t reserved;
+    uint64_t blocked_write_count;
+    uint64_t blocked_trim_count;
+    uint64_t blocked_passthrough_count;
+} AegisKmdfStatusPayload;
+
+typedef struct AegisKmdfSetPolicyPayload {
+    uint32_t magic;
+    uint8_t enable_write_block;
+    uint8_t reserved[3];
+} AegisKmdfSetPolicyPayload;
+
 typedef enum AegisFilterAction {
     AEGIS_FILTER_PASS_THROUGH = 0,
     AEGIS_FILTER_DENY_WRITE_PROTECTED = 1
@@ -93,6 +115,21 @@ AegisFilterAction aegis_kmdf_evaluate_ioctl_buffer(
     uint8_t is_32bit_process,
     const uint8_t* input_buf,
     size_t input_len
+);
+
+/**
+ * Handles Aegis KMDF control IOCTLs (AEGIS_IOCTL_FILTER_GET_STATUS / SET_POLICY).
+ * Returns 0 on success, -1 on invalid args/magic, -2 on unsupported IOCTL,
+ * -3 when refusing to write-block an OS boot/paging disk.
+ */
+int aegis_kmdf_handle_control_ioctl(
+    AegisDiskPolicyContext* ctx,
+    uint32_t ioctl_code,
+    const uint8_t* input_buf,
+    size_t input_len,
+    uint8_t* output_buf,
+    size_t output_cap,
+    size_t* out_written
 );
 
 #ifdef __cplusplus

@@ -4,6 +4,26 @@ All notable changes to **Aegis Forensic Write Blocker (`aegis-forensic-wb`)** ar
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-25
+
+### Added & Improved (Competitive Hardening & Master-Detail DFIR Console)
+- **Master-Detail DFIR Console & Live Forensic Inspector (`desktop/src/App.tsx`, `desktop/src/i18n/translations.ts`, `desktop/src/services/api.ts`)**:
+  - Upgraded the storage topology view to a high-density Master-Detail table + right-hand Forensic Device Inspector (with 1-click toggle to Cards view) and expanded the top KPI strip to 4 cards (adding **Escrituras Rechazadas / Writes Refused**).
+  - Added live **Verificar Bloqueo Real (Self-Test)** (LBA 0 read preview + OS read-only + non-destructive write-refusal verification sealed in the SHA-256 audit ledger) and **Leer SMART (Solo Lectura)** passive health/temperature inspection directly inside the Inspector, plus a **DriverHealth** telemetry footer bar.
+- **Per-Device Persistent Hardware Policy (`S:<serial>|<size_bytes>`) (`crates/aegis-core/src/domain/mod.rs`, `crates/aegis-core/src/service.rs`, `crates/aegis-cli/src/main.rs`)**:
+  - Added deterministic physical hardware identity computation (`compute_hardware_identity`) with anti-collision guards for generic USB card readers (`EPHEMERAL:<id>`), optional **"Remember policy"** persistence (`--remember` in CLI / checkbox in 2-step modal) across reconnections, and automatic revocation on `block_device()` or emergency `block_all_external()`.
+- **Native HAL v1.1 Across Windows, macOS & Linux (`native/include/aegis_hal.h`, `native/windows/vds_ioctl_hal.cpp`, `native/macos/diskarb_hal.cpp`, `native/linux/blockdev_hal.cpp`)**:
+  - Added real macOS `aegis_hal_set_read_only` enforcement via `posix_spawn("/sbin/mount", "-u", "-o", "rdonly,noatime", ...)` with `MNT_RDONLY` verification (replacing the prior `-4` stub).
+  - Added physical vs logical sector alignment (`512n`/`512e`/`4Kn`), GPT/MBR partition layout summary, honest `hpa_dco_status` (`UNKNOWN_USB_BRIDGE`, `N/A_NVME`, `UNVERIFIED`), `aegis_hal_get_driver_health`, non-destructive `aegis_hal_verify_write_block`, strictly passive `aegis_hal_read_smart`, and `aegis_hal_get_block_size_bytes` (fixing raw block-device imaging when `metadata().len() == 0`).
+  - Hardened `deploy/linux/99-aegis-forensic-wb.rules` with `findmnt -n -o SOURCE /` root-disk guard.
+- **KMDF Control IOCTL ABI v1.1 & NVMe Fail-Closed Unification (`native/windows/kmdf_filter/`, `native/common/command_classifier.cpp`, `deploy/windows/build-kmdf-driver.ps1`)**:
+  - Unified NVMe `0x06` (`IDENTIFY`) so it is allowed ONLY under NVMe Admin (`sub_opcode == 1`) and fail-closed under NVM I/O (`sub_opcode == 0`).
+  - Added KMDF control IOCTLs (`AEGIS_IOCTL_FILTER_GET_STATUS`, `AEGIS_IOCTL_FILTER_SET_POLICY`) with `DO_SYSTEM_BOOT_PARTITION` / `EvtDeviceUsageNotification` boot/paging-disk kernel guard and WDK/EWDK build script (`deploy/windows/build-kmdf-driver.ps1`).
+- **Daemon API Security Hardening (`crates/aegis-daemon/src/main.rs`, `desktop/src-tauri/src/lib.rs`)**:
+  - Replaced permissive CORS with restricted localhost/Tauri origin allowlist and enforced Bearer / `X-Aegis-Token` authentication (`AEGIS_API_TOKEN` or `0600` `daemon.token`) on all mutating `POST` routes, plus new `POST /api/v1/devices/verify` and `GET /api/v1/devices/{id}/smart` endpoints.
+- **Competitive Analysis Whitepaper (`docs/07-whitepaper/analisis-writeblocker-in-vs-aegis-v1.1.0.md`)**:
+  - Published full forensic & engineering benchmark comparing `writeblocker.in` (FFWB/DTWB) vs Aegis `v1.1.0`.
+
 ## [1.0.3] - 2026-12-23
 
 ### Fixed (Critical Forensic Security Fix)

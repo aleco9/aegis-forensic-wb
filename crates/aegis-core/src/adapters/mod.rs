@@ -1,4 +1,6 @@
-use crate::domain::{AegisError, AegisResult, DeviceProtectionState, StorageDevice};
+use crate::domain::{
+    compute_hardware_identity, AegisError, AegisResult, DeviceProtectionState, StorageDevice,
+};
 use crate::patterns::{DeviceProtectionStateMachine, WriteBlockerStrategy};
 use crate::ports::{BlockDevicePort, PersistedPolicyConfig, PolicyStorePort};
 use aegis_hal_ffi::{enumerate_native_devices, set_native_read_only, BusType};
@@ -28,6 +30,8 @@ impl BlockDevicePort for OsNativeBlockAdapter {
                 } else {
                     DeviceProtectionState::Unprotected
                 };
+                let (hardware_identity, identity_persistable) =
+                    compute_hardware_identity(&d.serial, d.size_bytes, &d.device_id);
                 StorageDevice {
                     device_id: d.device_id,
                     device_path: d.device_path,
@@ -35,9 +39,36 @@ impl BlockDevicePort for OsNativeBlockAdapter {
                     model: d.model,
                     firmware_revision: d.firmware_revision,
                     serial: d.serial,
+                    hardware_identity,
+                    identity_persistable,
+                    policy_remembered: false,
                     bus_type: d.bus_type,
                     size_bytes: d.size_bytes,
                     sector_size: d.sector_size,
+                    physical_sector_size: if d.physical_sector_size > 0 {
+                        d.physical_sector_size
+                    } else {
+                        d.sector_size
+                    },
+                    sector_alignment: if d.sector_alignment.is_empty() {
+                        "512n".to_string()
+                    } else {
+                        d.sector_alignment
+                    },
+                    partition_style: if d.partition_style.is_empty() {
+                        "UNKNOWN".to_string()
+                    } else {
+                        d.partition_style
+                    },
+                    partition_count: d.partition_count,
+                    partitions_summary: d.partitions_summary,
+                    bridge_type: d.bridge_type,
+                    hpa_dco_status: if d.hpa_dco_status.is_empty() {
+                        "UNVERIFIED".to_string()
+                    } else {
+                        d.hpa_dco_status
+                    },
+                    kernel_filter_active: d.kernel_filter_active,
                     state,
                     is_boot_disk: d.is_boot_disk,
                     is_ssd: d.is_ssd,
@@ -165,16 +196,30 @@ impl VirtualBlockDeviceAdapter {
         }
 
         let actual_size = std::fs::metadata(&path)?.len();
+        let serial = format!("AEGIS-VSN-{}", device_id.to_uppercase());
+        let (hardware_identity, identity_persistable) =
+            compute_hardware_identity(&serial, actual_size, device_id);
         let dev = StorageDevice {
             device_id: device_id.to_string(),
             device_path: path.display().to_string(),
             vendor: "Aegis Virtual Lab".to_string(),
             model: format!("Aegis Virtual {:?} Witness Media", bus_type),
-            firmware_revision: "1.0".to_string(),
-            serial: format!("AEGIS-VSN-{}", device_id.to_uppercase()),
+            firmware_revision: "1.1".to_string(),
+            serial,
+            hardware_identity,
+            identity_persistable,
+            policy_remembered: false,
             bus_type,
             size_bytes: actual_size,
             sector_size: 512,
+            physical_sector_size: 512,
+            sector_alignment: "512n".to_string(),
+            partition_style: "RAW".to_string(),
+            partition_count: 0,
+            partitions_summary: "Virtual forensic witness image".to_string(),
+            bridge_type: "Aegis Virtual Block Bus".to_string(),
+            hpa_dco_status: "NONE".to_string(),
+            kernel_filter_active: true,
             state: if write_blocked {
                 DeviceProtectionState::WriteBlocked
             } else {

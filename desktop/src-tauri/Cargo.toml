@@ -16,5 +16,6 @@ tauri-build = { version = "2", features = [] }
 aegis-core = { path = "../../crates/aegis-core" }
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-shell = "2"

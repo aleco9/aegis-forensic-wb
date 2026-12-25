@@ -393,6 +393,60 @@ AegisFilterAction aegis_kmdf_evaluate_ioctl_buffer(
     return aegis_kmdf_evaluate_irp(ctx, &irp);
 }
 
+int aegis_kmdf_handle_control_ioctl(
+    AegisDiskPolicyContext* ctx,
+    uint32_t ioctl_code,
+    const uint8_t* input_buf,
+    size_t input_len,
+    uint8_t* output_buf,
+    size_t output_cap,
+    size_t* out_written
+) {
+    if (!ctx) {
+        return -1;
+    }
+    if (out_written) {
+        *out_written = 0;
+    }
+
+    if (ioctl_code == AEGIS_IOCTL_FILTER_GET_STATUS) {
+        AegisKmdfStatusPayload status;
+        if (!output_buf || output_cap < sizeof(AegisKmdfStatusPayload)) {
+            return -1;
+        }
+        memset(&status, 0, sizeof(status));
+        status.abi_version = AEGIS_KMDF_ABI_VERSION;
+        status.is_write_blocked = ctx->is_write_blocked;
+        status.is_boot_disk = ctx->is_boot_disk;
+        status.blocked_write_count = ctx->blocked_write_count;
+        status.blocked_trim_count = ctx->blocked_trim_count;
+        status.blocked_passthrough_count = ctx->blocked_passthrough_count;
+        memcpy(output_buf, &status, sizeof(status));
+        if (out_written) {
+            *out_written = sizeof(status);
+        }
+        return 0;
+    }
+
+    if (ioctl_code == AEGIS_IOCTL_FILTER_SET_POLICY) {
+        AegisKmdfSetPolicyPayload req;
+        if (!input_buf || input_len < sizeof(AegisKmdfSetPolicyPayload)) {
+            return -1;
+        }
+        memcpy(&req, input_buf, sizeof(req));
+        if (req.magic != AEGIS_KMDF_POLICY_MAGIC) {
+            return -1;
+        }
+        if (ctx->is_boot_disk && req.enable_write_block != 0U) {
+            return -3; /* Never allow write-blocking the OS boot/paging disk */
+        }
+        ctx->is_write_blocked = req.enable_write_block ? 1U : 0U;
+        return 0;
+    }
+
+    return -2;
+}
+
 #ifdef _KERNEL_MODE
 /*
  * Windows WDK KMDF Driver Entrypoints (compiled when building with WDK + KMDF 1.15+).
@@ -406,8 +460,25 @@ AegisFilterAction aegis_kmdf_evaluate_ioctl_buffer(
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(AegisDiskPolicyContext, AegisGetDeviceContext)
 
 EVT_WDF_DRIVER_DEVICE_ADD AegisEvtDeviceAdd;
+EVT_WDF_DEVICE_USAGE_NOTIFICATION AegisEvtDeviceUsageNotification;
 EVT_WDF_IO_QUEUE_IO_WRITE AegisEvtIoWrite;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AegisEvtIoDeviceControl;
+
+VOID AegisEvtDeviceUsageNotification(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_SPECIAL_FILE_TYPE NotificationType,
+    _In_ BOOLEAN IsInNotificationPath
+) {
+    if (IsInNotificationPath &&
+        (NotificationType == WdfSpecialFilePaging ||
+         NotificationType == WdfSpecialFileHibernation ||
+         NotificationType == WdfSpecialFileDump ||
+         NotificationType == WdfSpecialFileBoot)) {
+        AegisDiskPolicyContext* ctx = AegisGetDeviceContext(Device);
+        ctx->is_boot_disk = 1;
+        ctx->is_write_blocked = 0;
+    }
+}
 
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath) {
     WDF_DRIVER_CONFIG config;
@@ -419,6 +490,11 @@ NTSTATUS AegisEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Device
     UNREFERENCED_PARAMETER(Driver);
     WdfFdoInitSetFilter(DeviceInit);
 
+    WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
+    pnpCallbacks.EvtDeviceUsageNotification = AegisEvtDeviceUsageNotification;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
+
     WDF_OBJECT_ATTRIBUTES attrs;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, AegisDiskPolicyContext);
 
@@ -427,8 +503,14 @@ NTSTATUS AegisEvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT Device
     if (!NT_SUCCESS(status)) return status;
 
     AegisDiskPolicyContext* ctx = AegisGetDeviceContext(device);
-    ctx->is_write_blocked = 1; /* Fail-closed default for external media */
-    ctx->is_boot_disk = 0;
+    PDEVICE_OBJECT wdmDev = WdfDeviceWdmGetPhysicalDevice(device);
+    if (wdmDev && (wdmDev->Flags & DO_SYSTEM_BOOT_PARTITION)) {
+        ctx->is_boot_disk = 1;
+        ctx->is_write_blocked = 0;
+    } else {
+        ctx->is_write_blocked = 1; /* Fail-closed default for external media */
+        ctx->is_boot_disk = 0;
+    }
 
     WDF_IO_QUEUE_CONFIG queueConfig;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);
@@ -478,6 +560,37 @@ VOID AegisEvtIoDeviceControl(
             inputBuf = NULL;
             actualLen = 0;
         }
+    }
+
+    if (IoControlCode == AEGIS_IOCTL_FILTER_GET_STATUS ||
+        IoControlCode == AEGIS_IOCTL_FILTER_SET_POLICY) {
+        PVOID outputBuf = NULL;
+        size_t outputCap = 0;
+        size_t written = 0;
+        if (OutputBufferLength > 0) {
+            NTSTATUS outStatus = WdfRequestRetrieveOutputBuffer(Request, 0, &outputBuf, &outputCap);
+            if (!NT_SUCCESS(outStatus)) {
+                outputBuf = NULL;
+                outputCap = 0;
+            }
+        }
+        int rc = aegis_kmdf_handle_control_ioctl(
+            ctx,
+            (uint32_t)IoControlCode,
+            (const uint8_t*)inputBuf,
+            actualLen,
+            (uint8_t*)outputBuf,
+            outputCap,
+            &written
+        );
+        if (rc == 0) {
+            WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, written);
+        } else if (rc == -3) {
+            WdfRequestComplete(Request, STATUS_ACCESS_DENIED);
+        } else {
+            WdfRequestComplete(Request, STATUS_INVALID_PARAMETER);
+        }
+        return;
     }
 
     if (aegis_kmdf_evaluate_ioctl_buffer(

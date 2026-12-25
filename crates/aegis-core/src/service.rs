@@ -2,14 +2,21 @@ use crate::adapters::{JsonPolicyStore, OsNativeBlockAdapter, VirtualBlockDeviceA
 use crate::audit::{AuditEntryInput, HashChainAuditLedger};
 use crate::domain::{
     AegisError, AegisResult, AuditEntry, CommandInspectionOutcome, CommandInspectionRequest,
-    DaubertValidationReport, DeviceProtectionState, ExaminerProfile, ForensicEvent, StorageDevice,
+    DaubertValidationReport, DeviceProtectionState, DeviceSelfTestReport, DualTimestamp,
+    ExaminerProfile, ForensicEvent, SmartHealthSnapshot, StorageDevice,
 };
 use crate::patterns::{
     CommandInspectionChain, CommandInvoker, DeviceProtectionStateMachine, ForensicEventBus,
 };
-use crate::ports::{AuditLedgerPort, BlockDevicePort, PersistedPolicyConfig, PolicyStorePort};
+use crate::ports::{
+    AuditLedgerPort, BlockDevicePort, PersistedPolicyConfig, PolicyStorePort, TrustedDevicePolicy,
+};
 use crate::validation::DaubertValidator;
-use aegis_hal_ffi::{platform_name, BusType};
+use aegis_hal_ffi::{
+    get_driver_health, platform_name, read_native_smart, verify_native_write_block, BusType,
+    DriverHealth,
+};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,9 +29,11 @@ pub struct EngineStatus {
     pub auto_block_new_devices: bool,
     pub audit_chain_valid: bool,
     pub audit_entry_count: usize,
+    pub writes_refused_count: usize,
     pub protected_device_count: usize,
     pub authorized_destination_count: usize,
     pub trusted_system_count: usize,
+    pub driver_health: DriverHealth,
     pub examiner: ExaminerProfile,
 }
 
@@ -175,6 +184,33 @@ impl AegisForensicEngine {
         Ok(enabled)
     }
 
+    fn persisted_override_for(&self, dev: &StorageDevice) -> Option<String> {
+        if !dev.identity_persistable || dev.hardware_identity.is_empty() {
+            return None;
+        }
+        let cfg = self.policy_config.lock().expect("policy poisoned");
+        cfg.trusted_devices
+            .iter()
+            .find(|t| {
+                t.auto_block_override
+                    && !t.hardware_identity.is_empty()
+                    && t.hardware_identity == dev.hardware_identity
+            })
+            .map(|t| t.reason.clone())
+    }
+
+    fn clear_persisted_policy_for_device(&self, device_id: &str, hardware_identity: &str) {
+        let mut cfg = self.policy_config.lock().expect("policy poisoned");
+        let before = cfg.trusted_devices.len();
+        cfg.trusted_devices.retain(|t| {
+            t.device_id != device_id
+                && (hardware_identity.is_empty() || t.hardware_identity != hardware_identity)
+        });
+        if cfg.trusted_devices.len() != before {
+            let _ = self.policy_store.save(&cfg);
+        }
+    }
+
     pub fn list_devices_read_only(&self) -> AegisResult<Vec<StorageDevice>> {
         let mut physical = self.os_adapter.list_devices().unwrap_or_default();
         let auth_map = self
@@ -189,10 +225,14 @@ impl AegisForensicEngine {
             .clone();
 
         for dev in &mut physical {
+            let persisted_reason = self.persisted_override_for(dev);
+            if persisted_reason.is_some() {
+                dev.policy_remembered = true;
+            }
             if dev.state == DeviceProtectionState::Unprotected {
-                if let Some(reason) = auth_map.get(&dev.device_id) {
+                if let Some(reason) = auth_map.get(&dev.device_id).cloned().or(persisted_reason) {
                     dev.state = DeviceProtectionState::AuthorizedDestination;
-                    dev.last_authorization_reason = Some(reason.clone());
+                    dev.last_authorization_reason = Some(reason);
                 } else if let Some(err) = err_map.get(&dev.device_id) {
                     dev.enforcement_error = Some(err.clone());
                 }
@@ -200,6 +240,11 @@ impl AegisForensicEngine {
         }
 
         let mut virt = self.virtual_adapter.list_devices()?;
+        for dev in &mut virt {
+            if self.persisted_override_for(dev).is_some() {
+                dev.policy_remembered = true;
+            }
+        }
         physical.append(&mut virt);
         Ok(physical)
     }
@@ -224,7 +269,8 @@ impl AegisForensicEngine {
                     .authorized_physical_destinations
                     .lock()
                     .expect("authorized_physical_destinations poisoned")
-                    .contains_key(&dev.device_id);
+                    .contains_key(&dev.device_id)
+                    || self.persisted_override_for(dev).is_some();
                 if is_authorized {
                     continue;
                 }
@@ -294,10 +340,14 @@ impl AegisForensicEngine {
             .clone();
 
         for dev in &mut physical {
+            let persisted_reason = self.persisted_override_for(dev);
+            if persisted_reason.is_some() {
+                dev.policy_remembered = true;
+            }
             if dev.state == DeviceProtectionState::Unprotected {
-                if let Some(reason) = auth_map.get(&dev.device_id) {
+                if let Some(reason) = auth_map.get(&dev.device_id).cloned().or(persisted_reason) {
                     dev.state = DeviceProtectionState::AuthorizedDestination;
-                    dev.last_authorization_reason = Some(reason.clone());
+                    dev.last_authorization_reason = Some(reason);
                 } else if let Some(err) = err_map.get(&dev.device_id) {
                     dev.enforcement_error = Some(err.clone());
                 }
@@ -305,6 +355,11 @@ impl AegisForensicEngine {
         }
 
         let mut virt = self.virtual_adapter.list_devices()?;
+        for dev in &mut virt {
+            if self.persisted_override_for(dev).is_some() {
+                dev.policy_remembered = true;
+            }
+        }
         physical.append(&mut virt);
         Ok(physical)
     }
@@ -324,6 +379,13 @@ impl AegisForensicEngine {
             .filter(|d| d.state == DeviceProtectionState::TrustedSystem)
             .count();
         let entries = self.audit_ledger.entries()?;
+        let writes_refused_count = entries
+            .iter()
+            .filter(|e| {
+                e.event_type == "COMMAND_REFUSED"
+                    || matches!(e.verdict, Some(v) if v != aegis_hal_ffi::CommandVerdict::Allow)
+            })
+            .count();
         let chain_valid = self.audit_ledger.verify_chain_integrity().unwrap_or(false);
         let auto_block = self
             .policy_config
@@ -337,9 +399,11 @@ impl AegisForensicEngine {
             auto_block_new_devices: auto_block,
             audit_chain_valid: chain_valid,
             audit_entry_count: entries.len(),
+            writes_refused_count,
             protected_device_count: protected,
             authorized_destination_count: authorized,
             trusted_system_count: trusted,
+            driver_health: get_driver_health(),
             examiner: self.examiner(),
         })
     }
@@ -348,12 +412,14 @@ impl AegisForensicEngine {
         let virt_list = self.virtual_adapter.list_devices()?;
         if virt_list.iter().any(|d| d.device_id == device_id) {
             self.virtual_adapter.set_write_blocked(device_id, true)?;
-            let updated = self
+            let mut updated = self
                 .virtual_adapter
                 .list_devices()?
                 .into_iter()
                 .find(|d| d.device_id == device_id)
                 .ok_or_else(|| AegisError::DeviceNotFound(device_id.to_string()))?;
+            self.clear_persisted_policy_for_device(&updated.device_id, &updated.hardware_identity);
+            updated.policy_remembered = false;
             let ex = self.examiner();
             self.audit_ledger.record(AuditEntryInput {
                 event_type: "DEVICE_WRITE_BLOCKED".to_string(),
@@ -386,12 +452,14 @@ impl AegisForensicEngine {
             .lock()
             .expect("physical_enforcement_errors poisoned")
             .remove(device_id);
-        let updated = self
+        let mut updated = self
             .os_adapter
             .list_devices()?
             .into_iter()
             .find(|d| d.device_id == device_id || d.device_path == device_id)
             .ok_or_else(|| AegisError::DeviceNotFound(device_id.to_string()))?;
+        self.clear_persisted_policy_for_device(&updated.device_id, &updated.hardware_identity);
+        updated.policy_remembered = false;
         let ex = self.examiner();
         self.audit_ledger.record(AuditEntryInput {
             event_type: "DEVICE_WRITE_BLOCKED".to_string(),
@@ -432,13 +500,44 @@ impl AegisForensicEngine {
         justification: &str,
         confirmation_token: &str,
     ) -> AegisResult<StorageDevice> {
+        self.authorize_destination_with_persistence(
+            device_id,
+            justification,
+            confirmation_token,
+            false,
+        )
+    }
+
+    pub fn authorize_destination_with_persistence(
+        &self,
+        device_id: &str,
+        justification: &str,
+        confirmation_token: &str,
+        remember_policy: bool,
+    ) -> AegisResult<StorageDevice> {
         let virt_list = self.virtual_adapter.list_devices()?;
         if virt_list.iter().any(|d| d.device_id == device_id) {
-            let updated = self.virtual_adapter.authorize_destination(
+            let mut updated = self.virtual_adapter.authorize_destination(
                 device_id,
                 justification,
                 confirmation_token,
             )?;
+            if remember_policy && updated.identity_persistable {
+                let mut cfg = self.policy_config.lock().expect("policy poisoned");
+                cfg.trusted_devices
+                    .retain(|t| t.hardware_identity != updated.hardware_identity);
+                cfg.trusted_devices.push(TrustedDevicePolicy {
+                    device_id: updated.device_id.clone(),
+                    serial: updated.serial.clone(),
+                    hardware_identity: updated.hardware_identity.clone(),
+                    size_bytes: updated.size_bytes,
+                    auto_block_override: true,
+                    reason: justification.trim().to_string(),
+                    updated_at_utc: Utc::now().to_rfc3339(),
+                });
+                let _ = self.policy_store.save(&cfg);
+                updated.policy_remembered = true;
+            }
             let ex = self.examiner();
             self.audit_ledger.record(AuditEntryInput {
                 event_type: "DESTINATION_AUTHORIZED_RW".to_string(),
@@ -447,12 +546,24 @@ impl AegisForensicEngine {
                 opcode_hex: None,
                 verdict: None,
                 summary_es: format!(
-                    "ALERTA: Dispositivo {} autorizado como destino Lectura/Escritura. Motivo: {}",
-                    device_id, justification
+                    "ALERTA: Dispositivo {} autorizado como destino Lectura/Escritura{}. Motivo: {}",
+                    device_id,
+                    if updated.policy_remembered {
+                        " (política recordada por serie)"
+                    } else {
+                        ""
+                    },
+                    justification
                 ),
                 summary_en: format!(
-                    "ALERT: Device {} authorized as Read/Write destination. Reason: {}",
-                    device_id, justification
+                    "ALERT: Device {} authorized as Read/Write destination{}. Reason: {}",
+                    device_id,
+                    if updated.policy_remembered {
+                        " (policy remembered by serial)"
+                    } else {
+                        ""
+                    },
+                    justification
                 ),
                 examiner: ex.examiner_name,
                 case_number: ex.case_number,
@@ -488,6 +599,22 @@ impl AegisForensicEngine {
             .lock()
             .expect("physical_enforcement_errors poisoned")
             .remove(&dev.device_id);
+        if remember_policy && dev.identity_persistable {
+            let mut cfg = self.policy_config.lock().expect("policy poisoned");
+            cfg.trusted_devices
+                .retain(|t| t.hardware_identity != dev.hardware_identity);
+            cfg.trusted_devices.push(TrustedDevicePolicy {
+                device_id: dev.device_id.clone(),
+                serial: dev.serial.clone(),
+                hardware_identity: dev.hardware_identity.clone(),
+                size_bytes: dev.size_bytes,
+                auto_block_override: true,
+                reason: justification.trim().to_string(),
+                updated_at_utc: Utc::now().to_rfc3339(),
+            });
+            let _ = self.policy_store.save(&cfg);
+            dev.policy_remembered = true;
+        }
         let ex = self.examiner();
         self.audit_ledger.record(AuditEntryInput {
             event_type: "DESTINATION_AUTHORIZED_RW".to_string(),
@@ -496,12 +623,24 @@ impl AegisForensicEngine {
             opcode_hex: None,
             verdict: None,
             summary_es: format!(
-                "ALERTA: Dispositivo fisico {} autorizado como destino Lectura/Escritura. Motivo: {}",
-                dev.device_id, justification
+                "ALERTA: Dispositivo fisico {} autorizado como destino Lectura/Escritura{}. Motivo: {}",
+                dev.device_id,
+                if dev.policy_remembered {
+                    " (política recordada por serie)"
+                } else {
+                    ""
+                },
+                justification
             ),
             summary_en: format!(
-                "ALERT: Physical device {} authorized as Read/Write destination. Reason: {}",
-                dev.device_id, justification
+                "ALERT: Physical device {} authorized as Read/Write destination{}. Reason: {}",
+                dev.device_id,
+                if dev.policy_remembered {
+                    " (policy remembered by serial)"
+                } else {
+                    ""
+                },
+                justification
             ),
             examiner: ex.examiner_name,
             case_number: ex.case_number,
@@ -532,6 +671,13 @@ impl AegisForensicEngine {
             .lock()
             .expect("auto_block_attempted poisoned")
             .clear();
+        {
+            let mut cfg = self.policy_config.lock().expect("policy poisoned");
+            if !cfg.trusted_devices.is_empty() {
+                cfg.trusted_devices.clear();
+                let _ = self.policy_store.save(&cfg);
+            }
+        }
 
         for dev in self.os_adapter.list_devices().unwrap_or_default() {
             if !dev.is_boot_disk {
@@ -566,6 +712,138 @@ impl AegisForensicEngine {
             "CRITICAL",
         );
         Ok(count)
+    }
+
+    pub fn verify_device_write_block(&self, device_id: &str) -> AegisResult<DeviceSelfTestReport> {
+        let devices = self.list_devices_read_only()?;
+        let dev = devices
+            .into_iter()
+            .find(|d| d.device_id == device_id || d.device_path == device_id)
+            .ok_or_else(|| AegisError::DeviceNotFound(device_id.to_string()))?;
+
+        let report = if dev.is_virtual {
+            let lba0 = self.virtual_adapter.read_sectors(&dev.device_id, 0, 1);
+            let (lba0_ok, preview) = match lba0 {
+                Ok(buf) => {
+                    let hex_str = buf
+                        .iter()
+                        .take(16)
+                        .map(|b| format!("{:02X}", b))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    (true, hex_str)
+                }
+                Err(_) => (false, String::new()),
+            };
+            let probe_data = vec![0xAAu8; dev.sector_size as usize];
+            let write_refused = self
+                .virtual_adapter
+                .attempt_write_sectors(&dev.device_id, 0, &probe_data)
+                .is_err();
+            let os_ro = dev.state == DeviceProtectionState::WriteBlocked;
+            let passed = os_ro && write_refused && lba0_ok;
+            DeviceSelfTestReport {
+                device_id: dev.device_id.clone(),
+                hardware_identity: dev.hardware_identity.clone(),
+                is_virtual: true,
+                passed,
+                os_read_only_verified: os_ro,
+                write_probe_refused: write_refused,
+                lba0_read_verified: lba0_ok,
+                os_error_code: if write_refused { 19 } else { 0 },
+                lba0_hex_preview: preview,
+                detail_es: if passed {
+                    "Auto-prueba forense APROBADA en medio testigo virtual: lectura LBA 0 íntegra y escritura rechazada.".to_string()
+                } else {
+                    "Auto-prueba forense FALLIDA: el medio virtual permite escritura o no está en modo Solo Lectura.".to_string()
+                },
+                detail_en: if passed {
+                    "Forensic self-test PASSED on virtual witness media: LBA 0 read intact and write refused.".to_string()
+                } else {
+                    "Forensic self-test FAILED: virtual media allows writes or is not Read-Only."
+                        .to_string()
+                },
+                timestamp: DualTimestamp::now(),
+            }
+        } else {
+            let native = verify_native_write_block(&dev.device_path).map_err(AegisError::Hal)?;
+            DeviceSelfTestReport {
+                device_id: dev.device_id.clone(),
+                hardware_identity: dev.hardware_identity.clone(),
+                is_virtual: false,
+                passed: native.passed,
+                os_read_only_verified: native.os_read_only_verified,
+                write_probe_refused: native.write_probe_refused,
+                lba0_read_verified: native.lba0_read_verified,
+                os_error_code: native.os_error_code,
+                lba0_hex_preview: native.lba0_hex_preview,
+                detail_es: native.detail_es,
+                detail_en: native.detail_en,
+                timestamp: DualTimestamp::now(),
+            }
+        };
+
+        let ex = self.examiner();
+        let event_type = if report.passed {
+            "DEVICE_SELF_TEST_PASSED"
+        } else {
+            "DEVICE_SELF_TEST_FAILED"
+        };
+        let _ = self.audit_ledger.record(AuditEntryInput {
+            event_type: event_type.to_string(),
+            device_id: report.device_id.clone(),
+            protocol: None,
+            opcode_hex: None,
+            verdict: None,
+            summary_es: report.detail_es.clone(),
+            summary_en: report.detail_en.clone(),
+            examiner: ex.examiner_name,
+            case_number: ex.case_number,
+        });
+        self.event_bus.publish(
+            event_type,
+            &report.device_id,
+            &report.detail_es,
+            &report.detail_en,
+            if report.passed { "SUCCESS" } else { "CRITICAL" },
+        );
+
+        Ok(report)
+    }
+
+    pub fn read_device_smart(&self, device_id: &str) -> AegisResult<SmartHealthSnapshot> {
+        let devices = self.list_devices_read_only()?;
+        let dev = devices
+            .into_iter()
+            .find(|d| d.device_id == device_id || d.device_path == device_id)
+            .ok_or_else(|| AegisError::DeviceNotFound(device_id.to_string()))?;
+
+        if dev.is_virtual {
+            return Ok(SmartHealthSnapshot {
+                device_id: dev.device_id,
+                available: true,
+                predict_failure: false,
+                temperature_celsius: Some(32),
+                health_status: "HEALTHY".to_string(),
+                detail_es: "Telemetría SMART virtual en modo estrictamente pasivo (solo lectura)."
+                    .to_string(),
+                detail_en: "Virtual SMART telemetry in strictly passive read-only mode."
+                    .to_string(),
+                timestamp: DualTimestamp::now(),
+            });
+        }
+
+        let native = read_native_smart(&dev.device_path).map_err(AegisError::Hal)?;
+        Ok(SmartHealthSnapshot {
+            device_id: dev.device_id,
+            available: native.available,
+            predict_failure: native.predict_failure,
+            temperature_celsius: native.temperature_celsius,
+            health_status: native.health_status,
+            detail_es: native.detail_es,
+            detail_en: native.detail_en,
+            timestamp: DualTimestamp::now(),
+        })
     }
 
     pub fn inspect_command(

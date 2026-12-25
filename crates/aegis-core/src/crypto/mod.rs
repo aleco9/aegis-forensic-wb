@@ -101,7 +101,23 @@ impl RawBitstreamImager {
         let sec_sz = if sector_size == 0 { 512 } else { sector_size } as usize;
 
         let mut src_file = File::open(src_path)?;
-        let total_len = src_file.metadata()?.len();
+        let mut total_len = src_file.metadata()?.len();
+        if total_len == 0 {
+            // Raw block device nodes (/dev/sdX, /dev/diskX, \\.\PhysicalDriveN) report metadata().len() == 0
+            if let Ok(end_pos) = src_file.seek(SeekFrom::End(0)) {
+                if end_pos > 0 {
+                    total_len = end_pos;
+                }
+                let _ = src_file.seek(SeekFrom::Start(0));
+            }
+            if total_len == 0 {
+                if let Some(ioctl_len) =
+                    aegis_hal_ffi::get_native_block_size_bytes(&src_path.to_string_lossy())
+                {
+                    total_len = ioctl_len;
+                }
+            }
+        }
         let total_sectors = total_len.div_ceil(sec_sz as u64);
 
         if let Some(parent) = dst_path.parent() {

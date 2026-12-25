@@ -19,9 +19,20 @@ export interface StorageDevice {
   model: string;
   firmware_revision?: string;
   serial: string;
+  hardware_identity?: string;
+  identity_persistable?: boolean;
+  policy_remembered?: boolean;
   bus_type: BusType;
   size_bytes: number;
   sector_size: number;
+  physical_sector_size?: number;
+  sector_alignment?: string;
+  partition_style?: string;
+  partition_count?: number;
+  partitions_summary?: string;
+  bridge_type?: string;
+  hpa_dco_status?: string;
+  kernel_filter_active?: boolean;
   state: DeviceProtectionState;
   is_boot_disk: boolean;
   is_ssd: boolean;
@@ -33,6 +44,41 @@ export interface StorageDevice {
   last_authorization_reason: string | null;
   enforcement_error?: string | null;
   blocked_command_count: number;
+}
+
+export interface DriverHealth {
+  platform: string;
+  driver_name: string;
+  driver_mode: string;
+  abi_version: string;
+  os_version: string;
+  kernel_protection_active: boolean;
+}
+
+export interface DeviceSelfTestReport {
+  device_id: string;
+  hardware_identity: string;
+  is_virtual: boolean;
+  passed: boolean;
+  os_read_only_verified: boolean;
+  write_probe_refused: boolean;
+  lba0_read_verified: boolean;
+  os_error_code: number;
+  lba0_hex_preview: string;
+  detail_es: string;
+  detail_en: string;
+  timestamp: DualTimestamp;
+}
+
+export interface SmartHealthSnapshot {
+  device_id: string;
+  available: boolean;
+  predict_failure: boolean;
+  temperature_celsius: number | null;
+  health_status: string;
+  detail_es: string;
+  detail_en: string;
+  timestamp: DualTimestamp;
 }
 
 export interface ExaminerProfile {
@@ -50,9 +96,11 @@ export interface EngineStatus {
   auto_block_new_devices: boolean;
   audit_chain_valid: boolean;
   audit_entry_count: number;
+  writes_refused_count?: number;
   protected_device_count: number;
   authorized_destination_count: number;
   trusted_system_count: number;
+  driver_health?: DriverHealth;
   examiner: ExaminerProfile;
 }
 

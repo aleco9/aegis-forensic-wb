@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
+  Cpu,
   Download,
   FileCheck2,
   HardDrive,
   Info,
+  LayoutGrid,
   Lock,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Table2,
   Unlock,
   UserCheck,
 } from "lucide-react";
@@ -21,15 +25,18 @@ import type {
   AuditEntry,
   BusType,
   DaubertValidationReport,
+  DeviceSelfTestReport,
   EngineStatus,
   ExaminerProfile,
   MultiHashDigest,
   RawAcquisitionReport,
+  SmartHealthSnapshot,
   StorageDevice,
 } from "./types/forensics";
 
 type TabKey = "topology" | "refusals" | "daubert" | "hasher";
 type BusFilter = "ALL" | BusType;
+type ViewMode = "master-detail" | "cards";
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 ** 4) return `${(bytes / 1024 ** 4).toFixed(2)} TB`;
@@ -45,6 +52,10 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<TabKey>("topology");
   const [busFilter, setBusFilter] = useState<BusFilter>("ALL");
+  const [viewMode, setViewMode] = useState<ViewMode>("master-detail");
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
+  const [selfTestResults, setSelfTestResults] = useState<Record<string, DeviceSelfTestReport>>({});
+  const [smartSnapshots, setSmartSnapshots] = useState<Record<string, SmartHealthSnapshot>>({});
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [devices, setDevices] = useState<StorageDevice[]>([]);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
@@ -63,6 +74,7 @@ export default function App() {
   const [authDevice, setAuthDevice] = useState<StorageDevice | null>(null);
   const [authReason, setAuthReason] = useState("");
   const [authToken, setAuthToken] = useState("");
+  const [authRememberPolicy, setAuthRememberPolicy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [tokenCopied, setTokenCopied] = useState(false);
 
@@ -139,6 +151,12 @@ export default function App() {
     busFilter === "ALL" ? true : d.bus_type === busFilter || (busFilter === "VIRTUAL" && d.is_virtual)
   );
 
+  const selectedDevice =
+    filteredDevices.find((d) => d.device_id === selectedDeviceId) ??
+    filteredDevices.find((d) => d.state !== "TRUSTED_SYSTEM") ??
+    filteredDevices[0] ??
+    null;
+
   const externalDevices = devices.filter((d) => d.state !== "TRUSTED_SYSTEM");
   const systemDevices = devices.filter((d) => d.state === "TRUSTED_SYSTEM");
   const protectedExternalCount = externalDevices.filter((d) => d.state === "WRITE_BLOCKED").length;
@@ -146,6 +164,9 @@ export default function App() {
   const unlockedExternalCount = externalDevices.filter(
     (d) => d.state === "AUTHORIZED_DESTINATION"
   ).length;
+  const writesRefusedCount =
+    status?.writes_refused_count ??
+    auditEntries.filter((e) => e.event_type === "COMMAND_REFUSED").length;
   const needsLockCount = unlockedExternalCount + unprotectedExternalCount;
   const autoBlockEnabled = status?.auto_block_new_devices ?? true;
 
@@ -209,14 +230,41 @@ export default function App() {
     if (!authDevice) return;
     try {
       setAuthError(null);
-      await forensicsApi.authorizeDestination(authDevice.device_id, authReason, authToken);
+      await forensicsApi.authorizeDestination(
+        authDevice.device_id,
+        authReason,
+        authToken,
+        authRememberPolicy
+      );
       setAuthDevice(null);
       setAuthReason("");
       setAuthToken("");
+      setAuthRememberPolicy(false);
       setTokenCopied(false);
       await refreshAll(false);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleSelfTest = async (deviceId: string) => {
+    try {
+      setBannerError(null);
+      const report = await forensicsApi.verifyDeviceWriteBlock(deviceId);
+      setSelfTestResults((prev) => ({ ...prev, [deviceId]: report }));
+      await refreshAll(false);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleReadSmart = async (deviceId: string) => {
+    try {
+      setBannerError(null);
+      const snap = await forensicsApi.readDeviceSmart(deviceId);
+      setSmartSnapshots((prev) => ({ ...prev, [deviceId]: snap }));
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -455,11 +503,11 @@ export default function App() {
           ))}
         </nav>
 
-        {/* TAB 1: Storage Topology Grid */}
+        {/* TAB 1: Storage Topology (Master-Detail DFIR Console + Cards View) */}
         {activeTab === "topology" && (
           <section className="space-y-4">
-            {/* Intuitive 3-Card Quick-Glance Status Summary */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {/* Intuitive 4-Card Quick-Glance Status Summary */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="rounded-lg border border-sky-500/40 bg-sky-950/25 px-4 py-3 flex items-center justify-between">
                 <div>
                   <div className="text-xs font-bold text-sky-300">{t.summarySystemTitle}</div>
@@ -503,6 +551,15 @@ export default function App() {
                   {unlockedExternalCount}
                 </span>
               </div>
+              <div className="rounded-lg border border-amber-500/40 bg-amber-950/20 px-4 py-3 flex items-center justify-between">
+                <div>
+                  <div className="text-xs font-bold text-amber-300">{t.summaryRefusedTitle}</div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">{t.summaryRefusedDesc}</div>
+                </div>
+                <span className="text-2xl font-extrabold font-mono text-amber-300">
+                  {writesRefusedCount}
+                </span>
+              </div>
             </div>
 
             <div className="rounded-lg border border-slate-800 bg-slate-900/60 px-3.5 py-2.5 flex items-center gap-2.5 text-xs text-slate-300">
@@ -510,172 +567,506 @@ export default function App() {
               <span>{t.topologyHint}</span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              {(["ALL", "USB", "SATA", "NVME", "VIRTUAL"] as BusFilter[]).map((bus) => (
-                <button
-                  key={bus}
-                  type="button"
-                  onClick={() => setBusFilter(bus)}
-                  className={`px-3 py-1.5 rounded text-xs font-bold border ${
-                    busFilter === bus
-                      ? "bg-emerald-500/20 border-emerald-400 text-emerald-300"
-                      : "bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  {bus === "ALL" ? t.filterAll : bus}
-                </button>
-              ))}
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {filteredDevices.map((dev) => {
-                const isProtected = dev.state === "WRITE_BLOCKED";
-                const isUnprotected = dev.state === "UNPROTECTED";
-                const isRw = dev.state === "AUTHORIZED_DESTINATION";
-                const isSys = dev.state === "TRUSTED_SYSTEM";
-
-                return (
-                  <div
-                    key={dev.device_id}
-                    className={`rounded-xl border p-4 bg-slate-900/80 space-y-3 ${
-                      isRw || isUnprotected
-                        ? "border-red-500/80 shadow-md shadow-red-950/40"
-                        : isSys
-                          ? "border-sky-500/50"
-                          : "border-emerald-500/40"
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {(["ALL", "USB", "SATA", "NVME", "VIRTUAL"] as BusFilter[]).map((bus) => (
+                  <button
+                    key={bus}
+                    type="button"
+                    onClick={() => setBusFilter(bus)}
+                    className={`px-3 py-1.5 rounded text-xs font-bold border ${
+                      busFilter === bus
+                        ? "bg-emerald-500/20 border-emerald-400 text-emerald-300"
+                        : "bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200"
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2.5">
-                        <HardDrive className="w-5 h-5 text-slate-300 shrink-0" />
-                        <div>
-                          <h3 className="font-bold text-white text-sm">{dev.model}</h3>
-                          <p className="text-xs font-mono text-slate-400">
-                            {dev.device_id} · {dev.bus_type} ·{" "}
-                            <span className="text-slate-200 font-semibold">
+                    {bus === "ALL" ? t.filterAll : bus}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1 rounded-md bg-slate-900 border border-slate-800 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setViewMode("master-detail")}
+                  className={`px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1.5 ${
+                    viewMode === "master-detail"
+                      ? "bg-slate-800 text-emerald-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <Table2 className="w-3.5 h-3.5" />
+                  {t.viewMasterDetail}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode("cards")}
+                  className={`px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1.5 ${
+                    viewMode === "cards"
+                      ? "bg-slate-800 text-emerald-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  {t.viewCards}
+                </button>
+              </div>
+            </div>
+
+            {viewMode === "master-detail" ? (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                {/* Master High-Density Table */}
+                <div className="lg:col-span-7 rounded-xl border border-slate-800 overflow-hidden bg-slate-900/70">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-900 text-slate-400 uppercase font-mono text-[11px]">
+                      <tr>
+                        <th className="p-3">{t.colDevice}</th>
+                        <th className="p-3">{t.colBus}</th>
+                        <th className="p-3">{t.colCapacity}</th>
+                        <th className="p-3">{t.colStatus}</th>
+                        <th className="p-3">{t.colActions}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800">
+                      {filteredDevices.map((dev) => {
+                        const isProtected = dev.state === "WRITE_BLOCKED";
+                        const isUnprotected = dev.state === "UNPROTECTED";
+                        const isRw = dev.state === "AUTHORIZED_DESTINATION";
+                        const isSys = dev.state === "TRUSTED_SYSTEM";
+                        const isSelected = selectedDevice?.device_id === dev.device_id;
+
+                        return (
+                          <tr
+                            key={dev.device_id}
+                            onClick={() => setSelectedDeviceId(dev.device_id)}
+                            className={`cursor-pointer transition-colors ${
+                              isSelected ? "bg-slate-800/80" : "hover:bg-slate-800/40"
+                            }`}
+                          >
+                            <td className="p-3">
+                              <div className="font-bold text-white">{dev.model}</div>
+                              <div className="font-mono text-[11px] text-slate-400">
+                                {dev.device_id}
+                                {dev.mount_point ? ` · ${dev.mount_point}` : ""}
+                              </div>
+                            </td>
+                            <td className="p-3 font-mono text-slate-300">{dev.bus_type}</td>
+                            <td className="p-3 font-mono text-slate-200 whitespace-nowrap">
                               {formatBytes(dev.size_bytes)}
-                            </span>
-                          </p>
+                            </td>
+                            <td className="p-3">
+                              <span
+                                className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold tracking-wide ${
+                                  isProtected
+                                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/50"
+                                    : isUnprotected
+                                      ? "bg-red-600/35 text-red-100 border border-red-500"
+                                      : isRw
+                                        ? "bg-red-600/30 text-red-200 border border-red-500"
+                                        : "bg-sky-500/20 text-sky-300 border border-sky-500/50"
+                                }`}
+                              >
+                                {isProtected
+                                  ? t.badgeProtected
+                                  : isUnprotected
+                                    ? t.badgeUnprotected
+                                    : isRw
+                                      ? t.badgeAuthorizedRw
+                                      : t.badgeTrustedSystem}
+                              </span>
+                            </td>
+                            <td className="p-3">
+                              {!isSys &&
+                                (isRw || isUnprotected ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleBlockDevice(dev.device_id);
+                                    }}
+                                    className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold flex items-center gap-1"
+                                  >
+                                    <Lock className="w-3 h-3" />
+                                    {t.actionEnforceRo}
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedDeviceId(dev.device_id);
+                                      setAuthDevice(dev);
+                                      setAuthReason("");
+                                      setAuthToken("");
+                                      setAuthRememberPolicy(false);
+                                      setAuthError(null);
+                                      setTokenCopied(false);
+                                    }}
+                                    className="px-2.5 py-1 rounded bg-red-900/70 hover:bg-red-800 border border-red-500/60 text-red-100 text-[11px] font-semibold flex items-center gap-1"
+                                  >
+                                    <Unlock className="w-3 h-3" />
+                                    {t.actionAuthorizeDest}
+                                  </button>
+                                ))}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Right-Hand Forensic Device Inspector */}
+                <aside className="lg:col-span-5 rounded-xl border border-slate-800 bg-slate-900/85 p-4 space-y-3">
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                      <Cpu className="w-4 h-4 text-emerald-400" />
+                      {t.inspectorTitle}
+                    </h3>
+                    {selectedDevice?.policy_remembered && (
+                      <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/50 text-amber-300 text-[10px] font-bold">
+                        {t.inspectorRememberedBadge}
+                      </span>
+                    )}
+                  </div>
+
+                  {!selectedDevice ? (
+                    <p className="text-xs text-slate-400">{t.inspectorSelectHint}</p>
+                  ) : (
+                    (() => {
+                      const dev = selectedDevice;
+                      const isSys = dev.state === "TRUSTED_SYSTEM";
+                      const selfTest = selfTestResults[dev.device_id];
+                      const smart = smartSnapshots[dev.device_id];
+                      const hpaLabel =
+                        dev.hpa_dco_status ||
+                        (dev.hpa_detected || dev.dco_detected ? "DETECTED" : "UNVERIFIED");
+
+                      return (
+                        <div className="space-y-3">
+                          <div>
+                            <div className="text-sm font-bold text-white">{dev.model}</div>
+                            <div className="text-xs font-mono text-slate-400">
+                              {dev.device_path} · {dev.bus_type} · {formatBytes(dev.size_bytes)}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs font-mono bg-slate-950/70 p-3 rounded-lg text-slate-400">
+                            <div className="col-span-2 truncate" title={dev.hardware_identity}>
+                              {t.inspectorIdentity}:{" "}
+                              <span className="text-emerald-300">
+                                {dev.hardware_identity || `EPHEMERAL:${dev.device_id}`}
+                              </span>
+                            </div>
+                            <div className="truncate">
+                              {t.fieldVendor}:{" "}
+                              <span className="text-slate-200">
+                                {dev.vendor || t.fieldUnknown}
+                              </span>
+                            </div>
+                            <div className="truncate">
+                              {t.fieldFirmware}:{" "}
+                              <span className="text-slate-200">
+                                {dev.firmware_revision || t.fieldUnknown}
+                              </span>
+                            </div>
+                            <div className="col-span-2 truncate" title={dev.serial}>
+                              SN: <span className="text-slate-200">{dev.serial}</span>
+                            </div>
+                            <div className="col-span-2">
+                              {t.inspectorSectors}:{" "}
+                              <span className="text-slate-200">
+                                {dev.sector_size} B / {dev.physical_sector_size || dev.sector_size} B
+                                {dev.sector_alignment ? ` (${dev.sector_alignment})` : ""}
+                              </span>
+                            </div>
+                            <div className="col-span-2 truncate" title={dev.partitions_summary}>
+                              {t.inspectorPartitions}:{" "}
+                              <span className="text-slate-200">
+                                {dev.partition_style || "RAW"} ({dev.partition_count ?? 0})
+                                {dev.partitions_summary ? ` — ${dev.partitions_summary}` : ""}
+                              </span>
+                            </div>
+                            <div className="col-span-2 truncate">
+                              {t.inspectorBridge}:{" "}
+                              <span className="text-slate-200">
+                                {dev.bridge_type || dev.bus_type}
+                              </span>
+                            </div>
+                            <div>
+                              HPA/DCO:{" "}
+                              <span
+                                className={
+                                  dev.hpa_detected || dev.dco_detected
+                                    ? "text-amber-400 font-bold"
+                                    : hpaLabel === "UNKNOWN_USB_BRIDGE"
+                                      ? "text-amber-300"
+                                      : "text-slate-200"
+                                }
+                              >
+                                {hpaLabel}
+                              </span>
+                            </div>
+                            <div>
+                              {t.inspectorKernelFilter}:{" "}
+                              <span
+                                className={
+                                  dev.kernel_filter_active ? "text-emerald-300" : "text-slate-400"
+                                }
+                              >
+                                {dev.kernel_filter_active ? "ACTIVE" : "USER_HAL"}
+                              </span>
+                            </div>
+                          </div>
+
+                          {dev.enforcement_error && (
+                            <div className="text-xs text-red-200 bg-red-950/60 border border-red-500/60 rounded px-2.5 py-1.5 font-medium">
+                              {dev.enforcement_error}
+                            </div>
+                          )}
+
+                          {dev.last_authorization_reason && (
+                            <div className="text-xs text-red-300 bg-red-950/40 border border-red-500/40 rounded px-2.5 py-1.5">
+                              RW Reason: {dev.last_authorization_reason}
+                            </div>
+                          )}
+
+                          {/* Live Forensic Diagnostic Actions */}
+                          <div className="flex flex-wrap gap-2">
+                            {!isSys && (
+                              <button
+                                type="button"
+                                onClick={() => void handleSelfTest(dev.device_id)}
+                                className="px-3 py-1.5 rounded bg-emerald-700/80 hover:bg-emerald-600 text-white text-xs font-semibold flex items-center gap-1.5"
+                              >
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                {t.actionSelfTest}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleReadSmart(dev.device_id)}
+                              className="px-3 py-1.5 rounded bg-sky-900/70 hover:bg-sky-800 border border-sky-500/50 text-sky-100 text-xs font-semibold flex items-center gap-1.5"
+                            >
+                              <Activity className="w-3.5 h-3.5" />
+                              {t.actionReadSmart}
+                            </button>
+                            {!isSys && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await forensicsApi.inspectWriteAttempt(dev.device_id);
+                                  await refreshAll(false);
+                                }}
+                                className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
+                              >
+                                {t.actionTestWrite}
+                              </button>
+                            )}
+                          </div>
+
+                          {selfTest && (
+                            <div
+                              className={`rounded-lg border p-3 text-xs space-y-1 ${
+                                selfTest.passed
+                                  ? "border-emerald-500/50 bg-emerald-950/35 text-emerald-200"
+                                  : "border-red-500/60 bg-red-950/40 text-red-200"
+                              }`}
+                            >
+                              <div className="font-bold">
+                                {selfTest.passed ? t.selfTestPassBadge : t.selfTestFailBadge}
+                              </div>
+                              <div>{lang === "es" ? selfTest.detail_es : selfTest.detail_en}</div>
+                              {selfTest.lba0_hex_preview && (
+                                <div className="font-mono text-[11px] text-slate-300 truncate">
+                                  LBA 0: {selfTest.lba0_hex_preview}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {smart && (
+                            <div className="rounded-lg border border-sky-500/40 bg-sky-950/25 p-3 text-xs space-y-1 text-sky-100">
+                              <div className="font-bold flex items-center justify-between">
+                                <span>SMART: {smart.health_status}</span>
+                                {smart.temperature_celsius !== null && (
+                                  <span className="font-mono">
+                                    {t.smartTempLabel}: {smart.temperature_celsius}°C
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-slate-300">
+                                {lang === "es" ? smart.detail_es : smart.detail_en}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()
+                  )}
+                </aside>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {filteredDevices.map((dev) => {
+                  const isProtected = dev.state === "WRITE_BLOCKED";
+                  const isUnprotected = dev.state === "UNPROTECTED";
+                  const isRw = dev.state === "AUTHORIZED_DESTINATION";
+                  const isSys = dev.state === "TRUSTED_SYSTEM";
+
+                  return (
+                    <div
+                      key={dev.device_id}
+                      className={`rounded-xl border p-4 bg-slate-900/80 space-y-3 ${
+                        isRw || isUnprotected
+                          ? "border-red-500/80 shadow-md shadow-red-950/40"
+                          : isSys
+                            ? "border-sky-500/50"
+                            : "border-emerald-500/40"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2.5">
+                          <HardDrive className="w-5 h-5 text-slate-300 shrink-0" />
+                          <div>
+                            <h3 className="font-bold text-white text-sm">{dev.model}</h3>
+                            <p className="text-xs font-mono text-slate-400">
+                              {dev.device_id} · {dev.bus_type} ·{" "}
+                              <span className="text-slate-200 font-semibold">
+                                {formatBytes(dev.size_bytes)}
+                              </span>
+                            </p>
+                          </div>
+                        </div>
+
+                        <span
+                          className={`px-2.5 py-1 rounded text-[11px] font-bold tracking-wide shrink-0 ${
+                            isProtected
+                              ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/50"
+                              : isUnprotected
+                                ? "bg-red-600/35 text-red-100 border border-red-500 animate-pulse"
+                                : isRw
+                                  ? "bg-red-600/30 text-red-200 border border-red-500 animate-pulse"
+                                  : "bg-sky-500/20 text-sky-300 border border-sky-500/50"
+                          }`}
+                        >
+                          {isProtected
+                            ? t.badgeProtected
+                            : isUnprotected
+                              ? t.badgeUnprotected
+                              : isRw
+                                ? t.badgeAuthorizedRw
+                                : t.badgeTrustedSystem}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs text-slate-400 font-mono bg-slate-950/60 p-2.5 rounded-lg">
+                        <div className="truncate" title={dev.vendor || t.fieldUnknown}>
+                          {t.fieldVendor}:{" "}
+                          <span className="text-slate-200">{dev.vendor || t.fieldUnknown}</span>
+                        </div>
+                        <div>
+                          {t.fieldCapacity}:{" "}
+                          <span className="text-slate-200">{formatBytes(dev.size_bytes)}</span>
+                        </div>
+                        <div className="truncate" title={dev.serial}>
+                          SN: <span className="text-slate-200">{dev.serial}</span>
+                        </div>
+                        <div>
+                          Sector:{" "}
+                          <span className="text-slate-200">
+                            {dev.sector_size} B{" "}
+                            {dev.sector_alignment ? `(${dev.sector_alignment})` : ""}
+                          </span>
+                        </div>
+                        <div className="truncate" title={dev.firmware_revision || t.fieldUnknown}>
+                          {t.fieldFirmware}:{" "}
+                          <span className="text-slate-200">
+                            {dev.firmware_revision || t.fieldUnknown}
+                          </span>
+                        </div>
+                        <div className="truncate" title={dev.mount_point || t.fieldUnknown}>
+                          {t.fieldMount}:{" "}
+                          <span className="text-slate-200">{dev.mount_point || "—"}</span>
+                        </div>
+                        <div>
+                          SSD/Flash:{" "}
+                          <span className={dev.is_ssd ? "text-amber-300" : "text-slate-200"}>
+                            {dev.is_ssd ? "YES (GC Alert)" : "NO"}
+                          </span>
+                        </div>
+                        <div>
+                          HPA/DCO:{" "}
+                          <span
+                            className={
+                              dev.hpa_detected || dev.dco_detected
+                                ? "text-amber-400 font-bold"
+                                : "text-slate-200"
+                            }
+                          >
+                            {dev.hpa_dco_status ||
+                              (dev.hpa_detected || dev.dco_detected ? "DETECTED" : "UNVERIFIED")}
+                          </span>
                         </div>
                       </div>
 
-                      <span
-                        className={`px-2.5 py-1 rounded text-[11px] font-bold tracking-wide shrink-0 ${
-                          isProtected
-                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/50"
-                            : isUnprotected
-                              ? "bg-red-600/35 text-red-100 border border-red-500 animate-pulse"
-                              : isRw
-                                ? "bg-red-600/30 text-red-200 border border-red-500 animate-pulse"
-                                : "bg-sky-500/20 text-sky-300 border border-sky-500/50"
-                        }`}
-                      >
-                        {isProtected
-                          ? t.badgeProtected
-                          : isUnprotected
-                            ? t.badgeUnprotected
-                            : isRw
-                              ? t.badgeAuthorizedRw
-                              : t.badgeTrustedSystem}
-                      </span>
-                    </div>
+                      {dev.enforcement_error && (
+                        <div className="text-xs text-red-200 bg-red-950/60 border border-red-500/60 rounded px-2.5 py-1.5 font-medium">
+                          {dev.enforcement_error}
+                        </div>
+                      )}
 
-                    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs text-slate-400 font-mono bg-slate-950/60 p-2.5 rounded-lg">
-                      <div className="truncate" title={dev.vendor || t.fieldUnknown}>
-                        {t.fieldVendor}:{" "}
-                        <span className="text-slate-200">{dev.vendor || t.fieldUnknown}</span>
-                      </div>
-                      <div>
-                        {t.fieldCapacity}:{" "}
-                        <span className="text-slate-200">{formatBytes(dev.size_bytes)}</span>
-                      </div>
-                      <div className="truncate" title={dev.serial}>
-                        SN: <span className="text-slate-200">{dev.serial}</span>
-                      </div>
-                      <div>
-                        Sector: <span className="text-slate-200">{dev.sector_size} B</span>
-                      </div>
-                      <div className="truncate" title={dev.firmware_revision || t.fieldUnknown}>
-                        {t.fieldFirmware}:{" "}
-                        <span className="text-slate-200">
-                          {dev.firmware_revision || t.fieldUnknown}
-                        </span>
-                      </div>
-                      <div className="truncate" title={dev.mount_point || t.fieldUnknown}>
-                        {t.fieldMount}:{" "}
-                        <span className="text-slate-200">{dev.mount_point || "—"}</span>
-                      </div>
-                      <div>
-                        SSD/Flash:{" "}
-                        <span className={dev.is_ssd ? "text-amber-300" : "text-slate-200"}>
-                          {dev.is_ssd ? "YES (GC Alert)" : "NO"}
-                        </span>
-                      </div>
-                      <div>
-                        HPA/DCO:{" "}
-                        {dev.hpa_detected || dev.dco_detected ? (
-                          <span className="text-amber-400 font-bold">DETECTED</span>
-                        ) : (
-                          <span className="text-slate-200">None</span>
-                        )}
-                      </div>
-                    </div>
+                      {dev.last_authorization_reason && (
+                        <div className="text-xs text-red-300 bg-red-950/40 border border-red-500/40 rounded px-2.5 py-1.5">
+                          RW Reason: {dev.last_authorization_reason}
+                        </div>
+                      )}
 
-                    {dev.enforcement_error && (
-                      <div className="text-xs text-red-200 bg-red-950/60 border border-red-500/60 rounded px-2.5 py-1.5 font-medium">
-                        {dev.enforcement_error}
-                      </div>
-                    )}
-
-                    {dev.last_authorization_reason && (
-                      <div className="text-xs text-red-300 bg-red-950/40 border border-red-500/40 rounded px-2.5 py-1.5">
-                        RW Reason: {dev.last_authorization_reason}
-                      </div>
-                    )}
-
-                    {!isSys && (
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        {isRw || isUnprotected ? (
+                      {!isSys && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          {isRw || isUnprotected ? (
+                            <button
+                              type="button"
+                              onClick={() => handleBlockDevice(dev.device_id)}
+                              className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5"
+                            >
+                              <Lock className="w-3.5 h-3.5" />
+                              {t.actionEnforceRo}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAuthDevice(dev);
+                                setAuthReason("");
+                                setAuthToken("");
+                                setAuthRememberPolicy(false);
+                                setAuthError(null);
+                                setTokenCopied(false);
+                              }}
+                              className="px-3 py-1.5 rounded bg-red-900/70 hover:bg-red-800 border border-red-500/60 text-red-100 text-xs font-semibold flex items-center gap-1.5"
+                            >
+                              <Unlock className="w-3.5 h-3.5" />
+                              {t.actionAuthorizeDest}
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => handleBlockDevice(dev.device_id)}
-                            className="px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5"
-                          >
-                            <Lock className="w-3.5 h-3.5" />
-                            {t.actionEnforceRo}
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAuthDevice(dev);
-                              setAuthReason("");
-                              setAuthToken("");
-                              setAuthError(null);
-                              setTokenCopied(false);
+                            onClick={async () => {
+                              await forensicsApi.inspectWriteAttempt(dev.device_id);
+                              await refreshAll(false);
                             }}
-                            className="px-3 py-1.5 rounded bg-red-900/70 hover:bg-red-800 border border-red-500/60 text-red-100 text-xs font-semibold flex items-center gap-1.5"
+                            className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
                           >
-                            <Unlock className="w-3.5 h-3.5" />
-                            {t.actionAuthorizeDest}
+                            {t.actionTestWrite}
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await forensicsApi.inspectWriteAttempt(dev.device_id);
-                            await refreshAll(false);
-                          }}
-                          className="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700"
-                        >
-                          {t.actionTestWrite}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </section>
         )}
 
@@ -991,6 +1382,18 @@ export default function App() {
               >
                 {isTokenMatched ? `✓ ${t.modalTokenMatched}` : t.modalTokenMismatch}
               </div>
+
+              {authDevice.identity_persistable && (
+                <label className="flex items-start gap-2 pt-2 text-xs text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={authRememberPolicy}
+                    onChange={(e) => setAuthRememberPolicy(e.target.checked)}
+                    className="mt-0.5 w-3.5 h-3.5 accent-amber-500"
+                  />
+                  <span>{t.modalRememberPolicyLabel}</span>
+                </label>
+              )}
             </div>
 
             {authError && <p className="text-xs text-red-400 font-semibold">{authError}</p>}
@@ -1069,6 +1472,25 @@ export default function App() {
           </div>
         </div>
       )}
+      {/* DriverHealth & Platform Telemetry Footer */}
+      <footer className="border-t border-slate-800 bg-slate-900/80 px-6 py-2.5 text-[11px] font-mono text-slate-400">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+          <div>
+            {t.driverFooterLabel}:{" "}
+            <span className="text-slate-200">
+              {status?.driver_health?.driver_name ?? "aegis_hal"} ·{" "}
+              {status?.driver_health?.driver_mode ?? "USER_MODE"}
+            </span>
+            {status?.driver_health?.abi_version
+              ? ` · ABI ${status.driver_health.abi_version}`
+              : ""}
+          </div>
+          <div>
+            {status?.driver_health?.os_version ?? status?.platform ?? "aegis"} · v
+            {status?.version ?? "1.1.0"}
+          </div>
+        </div>
+      </footer>
     </div>
   );
 }

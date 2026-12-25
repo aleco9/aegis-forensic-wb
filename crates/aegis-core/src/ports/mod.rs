@@ -21,6 +21,10 @@ pub trait AuditLedgerPort: Send + Sync {
 pub struct TrustedDevicePolicy {
     pub device_id: String,
     pub serial: String,
+    #[serde(default)]
+    pub hardware_identity: String,
+    #[serde(default)]
+    pub size_bytes: u64,
     pub auto_block_override: bool,
     pub reason: String,
     pub updated_at_utc: String,

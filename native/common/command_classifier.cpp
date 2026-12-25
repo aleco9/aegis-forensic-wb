@@ -346,13 +346,6 @@ void classify_nvme(uint8_t opcode, uint8_t sub_opcode, AegisCommandClassificatio
                 "Allowed: Forensic NVMe I/O READ operation.",
                 "NIST-CFTT-SWB-NVME-RO-04");
             return;
-        case 0x06:
-            fill_result(out, AEGIS_PROTO_NVME, opcode, sub_opcode, AEGIS_VERDICT_ALLOW,
-                "NVMe IDENTIFY", "READ_ONLY_QUERY",
-                "Permitido: Consulta NVMe IDENTIFY sin modificacion de datos.",
-                "Allowed: Read-only NVMe IDENTIFY query.",
-                "NIST-CFTT-SWB-NVME-RO-01");
-            return;
         case 0x01:
             fill_result(out, AEGIS_PROTO_NVME, opcode, sub_opcode, AEGIS_VERDICT_BLOCK_WRITE,
                 "NVMe WRITE", "MUTATING_WRITE",

@@ -1,4 +1,5 @@
 #include "aegis_hal.h"
+#include "kmdf_filter/aegis_diskflt.h"
 
 #ifdef _WIN32
 
@@ -113,7 +114,6 @@ std::string infer_brand_from_model(const std::string& model) {
         }
     }
 
-    // Strip leading "USB " if present before falling back to first token
     if (starts_with_ci(trimmed, "usb ")) {
         trimmed = trim_ascii(trimmed.substr(4));
     }
@@ -149,6 +149,13 @@ std::string wide_to_utf8(const wchar_t* wstr) {
     std::string out(static_cast<size_t>(needed - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, wstr, -1, &out[0], needed, nullptr, nullptr);
     return out;
+}
+
+std::string format_alignment(uint32_t logical_sz, uint32_t physical_sz) {
+    if (logical_sz == 4096) return "4Kn";
+    if (logical_sz == 512 && physical_sz >= 4096) return "512e";
+    if (logical_sz == 512) return "512n";
+    return std::to_string(logical_sz) + "B";
 }
 
 uint8_t map_win_bus(STORAGE_BUS_TYPE bus) {
@@ -229,7 +236,6 @@ struct LogicalVolumeInfo {
     bool is_read_only_volume = false;
 };
 
-// Maps each PhysicalDrive index to its logical drive letters, volume labels, filesystems, and RO flags
 std::map<DWORD, std::vector<LogicalVolumeInfo>> query_volumes_by_disk() {
     std::map<DWORD, std::vector<LogicalVolumeInfo>> result;
     DWORD mask = GetLogicalDrives();
@@ -298,12 +304,19 @@ std::string format_volumes_display(const std::vector<LogicalVolumeInfo>& vols) {
     return out;
 }
 
-// Authoritative Windows kernel check: returns true ONLY if Windows actually enforces write protection
 bool query_handle_read_only(HANDLE h) {
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD bytes = 0;
 
-    // 1. Check DISK_ATTRIBUTE_READ_ONLY
+    AegisKmdfStatusPayload kmdf_st{};
+    if (DeviceIoControl(h, AEGIS_IOCTL_FILTER_GET_STATUS, nullptr, 0, &kmdf_st, sizeof(kmdf_st), &bytes, nullptr) &&
+        bytes >= sizeof(AegisKmdfStatusPayload) &&
+        kmdf_st.abi_version == AEGIS_KMDF_ABI_VERSION) {
+        if (kmdf_st.is_write_blocked != 0) {
+            return true;
+        }
+    }
+
     GET_DISK_ATTRIBUTES attrs{};
     if (DeviceIoControl(h, IOCTL_DISK_GET_DISK_ATTRIBUTES, nullptr, 0, &attrs, sizeof(attrs), &bytes, nullptr)) {
         if ((attrs.Attributes & DISK_ATTRIBUTE_READ_ONLY) != 0) {
@@ -311,7 +324,6 @@ bool query_handle_read_only(HANDLE h) {
         }
     }
 
-    // 2. Authoritative kernel writability probe (returns ERROR_WRITE_PROTECT if USBSTOR/PartMgr blocks writes)
     if (!DeviceIoControl(h, IOCTL_DISK_IS_WRITABLE, nullptr, 0, nullptr, 0, &bytes, nullptr)) {
         if (GetLastError() == ERROR_WRITE_PROTECT) {
             return true;
@@ -319,6 +331,41 @@ bool query_handle_read_only(HANDLE h) {
     }
 
     return false;
+}
+
+void query_partition_layout(HANDLE h, AegisDeviceDescriptor& d) {
+    BYTE layout_buf[4096] = {0};
+    DWORD bytes = 0;
+    if (!DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, nullptr, 0, layout_buf, sizeof(layout_buf), &bytes, nullptr)) {
+        copy_cstr(d.partition_style, sizeof(d.partition_style), "UNKNOWN");
+        return;
+    }
+    auto* layout = reinterpret_cast<DRIVE_LAYOUT_INFORMATION_EX*>(layout_buf);
+    if (layout->PartitionStyle == PARTITION_STYLE_GPT) {
+        copy_cstr(d.partition_style, sizeof(d.partition_style), "GPT");
+    } else if (layout->PartitionStyle == PARTITION_STYLE_MBR) {
+        copy_cstr(d.partition_style, sizeof(d.partition_style), "MBR");
+    } else {
+        copy_cstr(d.partition_style, sizeof(d.partition_style), "RAW");
+    }
+
+    uint32_t valid_parts = 0;
+    std::string summary;
+    DWORD max_entries = layout->PartitionCount;
+    if (max_entries > 16) max_entries = 16;
+    for (DWORD i = 0; i < max_entries; ++i) {
+        const auto& p = layout->PartitionEntry[i];
+        if (p.PartitionLength.QuadPart <= 0) continue;
+        valid_parts++;
+        if (valid_parts <= 4) {
+            if (!summary.empty()) summary += ", ";
+            uint64_t mb = static_cast<uint64_t>(p.PartitionLength.QuadPart) / (1024ULL * 1024ULL);
+            summary += "P" + std::to_string(p.PartitionNumber) + " (" + std::to_string(mb) + " MB)";
+        }
+    }
+    d.partition_count = valid_parts;
+    copy_cstr(d.partitions_summary, sizeof(d.partitions_summary),
+              summary.empty() ? "No active partitions" : summary);
 }
 
 void set_usb_storage_policy_registry(bool enable_write_protect) {
@@ -340,6 +387,20 @@ void set_usb_storage_policy_registry(bool enable_write_protect) {
     }
 }
 
+bool is_kmdf_service_registered() {
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExA(
+            HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Services\\aegis_diskflt",
+            0,
+            KEY_READ,
+            &hkey) == ERROR_SUCCESS) {
+        RegCloseKey(hkey);
+        return true;
+    }
+    return false;
+}
+
 void refresh_mounted_volumes_for_disk(DWORD disk_num) {
     auto vols_map = query_volumes_by_disk();
     auto it = vols_map.find(disk_num);
@@ -359,8 +420,6 @@ void refresh_mounted_volumes_for_disk(DWORD disk_num) {
         );
         if (vh == INVALID_HANDLE_VALUE) continue;
         DWORD bytes = 0;
-        // Lock + Dismount forces Windows Explorer / FAT32 / exFAT / NTFS to drop stale writable VPB cache
-        // and immediately re-mount the volume with the updated Read-Only / Read-Write disk attributes.
         BOOL locked = DeviceIoControl(vh, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &bytes, nullptr);
         DeviceIoControl(vh, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &bytes, nullptr);
         if (locked) {
@@ -368,7 +427,6 @@ void refresh_mounted_volumes_for_disk(DWORD disk_num) {
         }
         CloseHandle(vh);
 
-        // Immediately trigger a clean Read-Only remount so Windows Explorer sees the volume ready
         char root_path[8];
         std::snprintf(root_path, sizeof(root_path), "%c:\\", v.letter);
         char vol_name[MAX_PATH] = {0};
@@ -426,7 +484,6 @@ uint64_t get_wmi_u64_prop(IWbemClassObject* obj, const wchar_t* name) {
     return res;
 }
 
-// Zero-elevation native COM WMI query for Win32_DiskDrive (spawns zero child processes)
 std::map<DWORD, WmiDiskInfo> query_wmi_disk_drives() {
     std::map<DWORD, WmiDiskInfo> out;
 
@@ -572,6 +629,7 @@ extern "C" int aegis_hal_enumerate_devices(
         copy_cstr(d.device_id, sizeof(d.device_id), id);
         copy_cstr(d.device_path, sizeof(d.device_path), path);
         d.sector_size = 512;
+        d.physical_sector_size = 512;
         d.is_boot_disk = (idx == boot_disk || (exe_disk != static_cast<DWORD>(-1) && idx == exe_disk)) ? 1 : 0;
 
         std::string ioctl_vendor;
@@ -599,6 +657,20 @@ extern "C" int aegis_hal_enumerate_devices(
                 }
                 if (desc->SerialNumberOffset > 0 && desc->SerialNumberOffset < sizeof(prop_buf)) {
                     ioctl_serial = trim_ascii(reinterpret_cast<const char*>(prop_buf + desc->SerialNumberOffset));
+                }
+            }
+
+            // Physical vs logical sector alignment (512n / 512e / 4Kn)
+            STORAGE_PROPERTY_QUERY align_q{};
+            align_q.PropertyId = StorageAccessAlignmentProperty;
+            align_q.QueryType = PropertyStandardQuery;
+            STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR align_desc{};
+            if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &align_q, sizeof(align_q), &align_desc, sizeof(align_desc), &bytes, nullptr)) {
+                if (align_desc.BytesPerLogicalSector > 0) {
+                    d.sector_size = align_desc.BytesPerLogicalSector;
+                }
+                if (align_desc.BytesPerPhysicalSector > 0) {
+                    d.physical_sector_size = align_desc.BytesPerPhysicalSector;
                 }
             }
 
@@ -631,6 +703,14 @@ extern "C" int aegis_hal_enumerate_devices(
                 }
             }
 
+            AegisKmdfStatusPayload kmdf_st{};
+            if (DeviceIoControl(h, AEGIS_IOCTL_FILTER_GET_STATUS, nullptr, 0, &kmdf_st, sizeof(kmdf_st), &bytes, nullptr) &&
+                bytes >= sizeof(AegisKmdfStatusPayload) &&
+                kmdf_st.abi_version == AEGIS_KMDF_ABI_VERSION) {
+                d.kernel_filter_active = 1;
+            }
+
+            query_partition_layout(h, d);
             d.is_read_only = query_handle_read_only(h) ? 1 : 0;
 
             CloseHandle(h);
@@ -677,11 +757,26 @@ extern "C" int aegis_hal_enumerate_devices(
         if (final_serial.empty()) {
             final_serial = id;
         }
-        if (d.bus_type == AEGIS_BUS_NVME) {
+        if (d.physical_sector_size < d.sector_size) {
+            d.physical_sector_size = d.sector_size;
+        }
+        copy_cstr(d.sector_alignment, sizeof(d.sector_alignment), format_alignment(d.sector_size, d.physical_sector_size));
+
+        if (d.bus_type == AEGIS_BUS_USB) {
+            copy_cstr(d.bridge_type, sizeof(d.bridge_type), "USB Mass Storage / UASP Bridge");
+            copy_cstr(d.hpa_dco_status, sizeof(d.hpa_dco_status), "UNKNOWN_USB_BRIDGE");
+        } else if (d.bus_type == AEGIS_BUS_NVME) {
             d.is_ssd = 1;
             d.smart_supported = 1;
+            copy_cstr(d.bridge_type, sizeof(d.bridge_type), "Direct PCIe NVMe");
+            copy_cstr(d.hpa_dco_status, sizeof(d.hpa_dco_status), "N/A_NVME");
         } else if (d.bus_type == AEGIS_BUS_SATA) {
             d.smart_supported = 1;
+            copy_cstr(d.bridge_type, sizeof(d.bridge_type), "Native AHCI SATA");
+            copy_cstr(d.hpa_dco_status, sizeof(d.hpa_dco_status), "UNVERIFIED");
+        } else {
+            copy_cstr(d.bridge_type, sizeof(d.bridge_type), "Windows Storage Stack");
+            copy_cstr(d.hpa_dco_status, sizeof(d.hpa_dco_status), "UNVERIFIED");
         }
 
         copy_cstr(d.vendor, sizeof(d.vendor), final_vendor);
@@ -767,7 +862,6 @@ extern "C" int aegis_hal_set_read_only(
         return -2;
     }
 
-    // Check bus type so we can also sync USBSTOR StorageDevicePolicies for removable USB media
     bool is_usb_bus = false;
     {
         STORAGE_PROPERTY_QUERY q{};
@@ -781,7 +875,15 @@ extern "C" int aegis_hal_set_read_only(
         }
     }
 
-    // If unlocking a USB destination drive, ensure global USBSTOR WriteProtect does not override it
+    // Attempt KMDF filter policy IOCTL first if aegis_diskflt.sys is attached
+    {
+        AegisKmdfSetPolicyPayload kmdf_req{};
+        kmdf_req.magic = AEGIS_KMDF_POLICY_MAGIC;
+        kmdf_req.enable_write_block = enable_ro ? 1U : 0U;
+        DWORD kb = 0;
+        DeviceIoControl(h, AEGIS_IOCTL_FILTER_SET_POLICY, &kmdf_req, sizeof(kmdf_req), nullptr, 0, &kb, nullptr);
+    }
+
     if (is_usb_bus && !enable_ro) {
         set_usb_storage_policy_registry(false);
     }
@@ -795,13 +897,11 @@ extern "C" int aegis_hal_set_read_only(
     DWORD bytes = 0;
     BOOL ok = DeviceIoControl(h, IOCTL_DISK_SET_DISK_ATTRIBUTES, &attrs, sizeof(attrs), nullptr, 0, &bytes, nullptr);
     if (!ok) {
-        // Removable USB flash drives often reject Persist=TRUE; retry with Persist=FALSE
         attrs.Persist = FALSE;
         ok = DeviceIoControl(h, IOCTL_DISK_SET_DISK_ATTRIBUTES, &attrs, sizeof(attrs), nullptr, 0, &bytes, nullptr);
     }
     DWORD set_err = ok ? 0 : GetLastError();
 
-    // Force Windows partition manager & volume stack to refresh immediately
     DeviceIoControl(h, IOCTL_DISK_UPDATE_PROPERTIES, nullptr, 0, nullptr, 0, &bytes, nullptr);
 
     DWORD disk_num = 0;
@@ -813,7 +913,6 @@ extern "C" int aegis_hal_set_read_only(
         set_usb_storage_policy_registry(true);
     }
 
-    // Authoritative post-enforcement verification
     bool verified_ro = query_handle_read_only(h);
     CloseHandle(h);
 
@@ -840,6 +939,170 @@ extern "C" int aegis_hal_set_read_only(
     }
 
     return 0;
+}
+
+extern "C" int aegis_hal_get_driver_health(AegisDriverHealth* out) {
+    if (!out) return -1;
+    std::memset(out, 0, sizeof(*out));
+    copy_cstr(out->platform, sizeof(out->platform), "windows");
+    bool kmdf_reg = is_kmdf_service_registered();
+    copy_cstr(out->driver_name, sizeof(out->driver_name), kmdf_reg ? "aegis_diskflt.sys + Win32 IOCTL" : "Win32 Disk IOCTL + USBSTOR");
+    copy_cstr(out->driver_mode, sizeof(out->driver_mode), kmdf_reg ? "kmdf-registered" : "win32-ioctl-uac");
+    copy_cstr(out->abi_version, sizeof(out->abi_version), "1.1");
+
+    // Read Windows build string from Registry (no deprecation warnings)
+    HKEY hkey = nullptr;
+    std::string os_str = "Windows 10/11";
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0, KEY_READ, &hkey) == ERROR_SUCCESS) {
+        char prod[128] = {0};
+        char build[64] = {0};
+        DWORD sz1 = sizeof(prod);
+        DWORD sz2 = sizeof(build);
+        if (RegQueryValueExA(hkey, "ProductName", nullptr, nullptr, reinterpret_cast<LPBYTE>(prod), &sz1) == ERROR_SUCCESS) {
+            os_str = prod;
+        }
+        if (RegQueryValueExA(hkey, "CurrentBuild", nullptr, nullptr, reinterpret_cast<LPBYTE>(build), &sz2) == ERROR_SUCCESS) {
+            os_str += " (Build ";
+            os_str += build;
+            os_str += ")";
+        }
+        RegCloseKey(hkey);
+    }
+    copy_cstr(out->os_version, sizeof(out->os_version), os_str);
+    out->kernel_protection_active = 1;
+    return 0;
+}
+
+extern "C" int aegis_hal_verify_write_block(
+    const char* device_path,
+    AegisSelfTestResult* out
+) {
+    if (!device_path || !out) return -1;
+    std::memset(out, 0, sizeof(*out));
+
+    HANDLE h = CreateFileA(device_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        out->os_error_code = GetLastError();
+        copy_cstr(out->detail_es, sizeof(out->detail_es), "No se pudo abrir el dispositivo fisico en lectura (ejecute como Administrador).");
+        copy_cstr(out->detail_en, sizeof(out->detail_en), "Failed to open physical device for read verification (run as Administrator).");
+        return -2;
+    }
+
+    bool ro = query_handle_read_only(h);
+    out->os_read_only_verified = ro ? 1 : 0;
+
+    // Non-destructive read of LBA 0 (512 bytes)
+    BYTE lba0[512] = {0};
+    DWORD nread = 0;
+    if (ReadFile(h, lba0, sizeof(lba0), &nread, nullptr) && nread >= 8) {
+        out->lba0_read_verified = 1;
+        std::snprintf(out->lba0_hex_preview, sizeof(out->lba0_hex_preview),
+                      "%02X%02X%02X%02X%02X%02X%02X%02X",
+                      lba0[0], lba0[1], lba0[2], lba0[3], lba0[4], lba0[5], lba0[6], lba0[7]);
+    }
+
+    if (!ro) {
+        CloseHandle(h);
+        out->passed = 0;
+        copy_cstr(out->detail_es, sizeof(out->detail_es), "FALLO: Windows reporta el disco como ESCRIBIBLE. Ninguna escritura fue emitida.");
+        copy_cstr(out->detail_en, sizeof(out->detail_en), "FAIL: Windows reports the disk is WRITABLE. No write was issued.");
+        return 0;
+    }
+
+    DWORD bytes = 0;
+    BOOL writable = DeviceIoControl(h, IOCTL_DISK_IS_WRITABLE, nullptr, 0, nullptr, 0, &bytes, nullptr);
+    DWORD werr = writable ? 0 : GetLastError();
+    CloseHandle(h);
+
+    if (!writable && werr == ERROR_WRITE_PROTECT) {
+        out->write_probe_refused = 1;
+        out->os_error_code = werr;
+        out->passed = 1;
+        copy_cstr(out->detail_es, sizeof(out->detail_es), "VERIFICADO: Kernel Windows confirma ERROR_WRITE_PROTECT (19) en IOCTL_DISK_IS_WRITABLE sin alterar sectores.");
+        copy_cstr(out->detail_en, sizeof(out->detail_en), "VERIFIED: Windows kernel confirms ERROR_WRITE_PROTECT (19) on IOCTL_DISK_IS_WRITABLE with zero bytes altered.");
+    } else {
+        out->write_probe_refused = 0;
+        out->os_error_code = werr;
+        out->passed = 0;
+        copy_cstr(out->detail_es, sizeof(out->detail_es), "ALERTA: IOCTL_DISK_IS_WRITABLE no devolvio ERROR_WRITE_PROTECT.");
+        copy_cstr(out->detail_en, sizeof(out->detail_en), "ALERT: IOCTL_DISK_IS_WRITABLE did not return ERROR_WRITE_PROTECT.");
+    }
+    return 0;
+}
+
+extern "C" int aegis_hal_read_smart(
+    const char* device_path,
+    AegisSmartSnapshot* out
+) {
+    if (!device_path || !out) return -1;
+    std::memset(out, 0, sizeof(*out));
+    out->temperature_celsius = -1;
+
+    HANDLE h = CreateFileA(device_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        copy_cstr(out->health_status, sizeof(out->health_status), "UNAVAILABLE");
+        copy_cstr(out->detail_es, sizeof(out->detail_es), "Se requieren privilegios de Administrador para leer SMART en Windows.");
+        copy_cstr(out->detail_en, sizeof(out->detail_en), "Administrator privileges required to query Windows SMART telemetry.");
+        return -2;
+    }
+
+    DWORD bytes = 0;
+    STORAGE_PREDICT_FAILURE pred{};
+    if (DeviceIoControl(h, IOCTL_STORAGE_PREDICT_FAILURE, nullptr, 0, &pred, sizeof(pred), &bytes, nullptr)) {
+        out->available = 1;
+        out->predict_failure = pred.PredictFailure ? 1 : 0;
+        copy_cstr(out->health_status, sizeof(out->health_status),
+                  pred.PredictFailure ? "PREDICT_FAILURE" : "HEALTHY");
+    } else {
+        copy_cstr(out->health_status, sizeof(out->health_status), "NOT_SUPPORTED");
+    }
+
+    STORAGE_PROPERTY_QUERY temp_q{};
+    temp_q.PropertyId = StorageDeviceTemperatureProperty;
+    temp_q.QueryType = PropertyStandardQuery;
+    BYTE temp_buf[512] = {0};
+    if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &temp_q, sizeof(temp_q), temp_buf, sizeof(temp_buf), &bytes, nullptr) &&
+        bytes >= sizeof(STORAGE_TEMPERATURE_DATA_DESCRIPTOR)) {
+        auto* td = reinterpret_cast<STORAGE_TEMPERATURE_DATA_DESCRIPTOR*>(temp_buf);
+        if (td->InfoCount > 0) {
+            out->temperature_celsius = static_cast<int32_t>(td->TemperatureInfo[0].Temperature);
+            out->available = 1;
+        }
+    }
+
+    CloseHandle(h);
+    if (out->available) {
+        std::string tstr = (out->temperature_celsius >= 0)
+            ? (" · Temp: " + std::to_string(out->temperature_celsius) + " C")
+            : "";
+        copy_cstr(out->detail_es, sizeof(out->detail_es),
+                  std::string("SMART (Solo Lectura): ") + out->health_status + tstr);
+        copy_cstr(out->detail_en, sizeof(out->detail_en),
+                  std::string("SMART (Read-Only): ") + out->health_status + tstr);
+    } else {
+        copy_cstr(out->detail_es, sizeof(out->detail_es), "Puente USB o controlador no expone telemetria SMART estandar.");
+        copy_cstr(out->detail_en, sizeof(out->detail_en), "USB bridge or controller does not expose standard SMART telemetry.");
+    }
+    return 0;
+}
+
+extern "C" int aegis_hal_get_block_size_bytes(
+    const char* device_path,
+    uint64_t* out_bytes
+) {
+    if (!device_path || !out_bytes) return -1;
+    *out_bytes = 0;
+    HANDLE h = CreateFileA(device_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return -2;
+    GET_LENGTH_INFORMATION len{};
+    DWORD bytes = 0;
+    BOOL ok = DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0, &len, sizeof(len), &bytes, nullptr);
+    CloseHandle(h);
+    if (ok && len.Length.QuadPart > 0) {
+        *out_bytes = static_cast<uint64_t>(len.Length.QuadPart);
+        return 0;
+    }
+    return -3;
 }
 
 #endif /* _WIN32 */

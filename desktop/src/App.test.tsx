@@ -12,7 +12,7 @@ describe("Aegis Forensic Write Blocker Console", () => {
     ).toBeInTheDocument();
 
     await waitFor(() => {
-      expect(screen.getByText(/Aegis Virtual USB Witness Media/i)).toBeInTheDocument();
+      expect(screen.getAllByText(/Aegis Virtual USB Witness Media/i).length).toBeGreaterThan(0);
       expect(screen.getByText(/Todos los Medios Externos Protegidos \(3\/3\)/i)).toBeInTheDocument();
       expect(
         screen.getByText(/Todo dispositivo que conectes a esta computadora quedará bloqueado/i)
@@ -25,7 +25,7 @@ describe("Aegis Forensic Write Blocker Console", () => {
   it("toggles between Spanish and English cleanly", async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText(/Aegis Virtual USB Witness Media/i)).toBeInTheDocument();
+      expect(screen.getAllByText(/Aegis Virtual USB Witness Media/i).length).toBeGreaterThan(0);
     });
     const toggleBtn = screen.getByLabelText("Toggle Language");
     fireEvent.click(toggleBtn);
@@ -70,7 +70,7 @@ describe("Aegis Forensic Write Blocker Console", () => {
   it("executes 3-stage Daubert validation wizard", async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText(/Aegis Virtual USB Witness Media/i)).toBeInTheDocument();
+      expect(screen.getAllByText(/Aegis Virtual USB Witness Media/i).length).toBeGreaterThan(0);
     });
     fireEvent.click(screen.getByText("Validación Daubert / NIST CFTT"));
     fireEvent.click(screen.getByText("Ejecutar Validación Empírica (Medio Testigo Virtual)"));
@@ -85,7 +85,7 @@ describe("Aegis Forensic Write Blocker Console", () => {
   it("computes multi-hash and acquires raw bitstream image in Tab 4", async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getByText(/Aegis Virtual USB Witness Media/i)).toBeInTheDocument();
+      expect(screen.getAllByText(/Aegis Virtual USB Witness Media/i).length).toBeGreaterThan(0);
     });
     fireEvent.click(screen.getByText("Multi-Hash e Imagen Raw"));
     fireEvent.click(screen.getByText("Calcular Multi-Hash"));
@@ -96,6 +96,27 @@ describe("Aegis Forensic Write Blocker Console", () => {
     fireEvent.click(screen.getByRole("button", { name: "Adquirir Imagen Raw (Solo Lectura)" }));
     await waitFor(() => {
       expect(screen.getByText(/VERIFIED MATCH: PASS \(100%\)/i)).toBeInTheDocument();
+    });
+  });
+
+  it("renders 4th KPI, Master-Detail inspector, live Self-Test, Read-Only SMART, and DriverHealth footer", async () => {
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText("Escrituras Rechazadas")).toBeInTheDocument();
+      expect(screen.getByText("Inspector Pericial de Dispositivo")).toBeInTheDocument();
+      expect(screen.getByText(/aegis_virtual_hal/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText("Verificar Bloqueo Real (Self-Test)"));
+    await waitFor(() => {
+      expect(screen.getByText("AUTO-PRUEBA APROBADA")).toBeInTheDocument();
+      expect(screen.getByText(/LBA 0: EB 52 90/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText("Leer SMART (Solo Lectura)"));
+    await waitFor(() => {
+      expect(screen.getByText(/SMART: HEALTHY/i)).toBeInTheDocument();
+      expect(screen.getByText(/Temperatura: 32°C/i)).toBeInTheDocument();
     });
   });
 });

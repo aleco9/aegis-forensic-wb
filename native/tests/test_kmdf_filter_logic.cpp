@@ -475,6 +475,61 @@ int main() {
         AEGIS_FILTER_DENY_WRITE_PROTECTED
     );
 
+    /* 12. KMDF Control IOCTLs (GET_STATUS & SET_POLICY + Boot Disk Guard) */
+    AegisKmdfStatusPayload st{};
+    size_t written = 0;
+    AEGIS_CHECK(
+        aegis_kmdf_handle_control_ioctl(
+            &ctx,
+            AEGIS_IOCTL_FILTER_GET_STATUS,
+            nullptr,
+            0,
+            reinterpret_cast<uint8_t*>(&st),
+            sizeof(st),
+            &written) == 0
+    );
+    AEGIS_CHECK(written == sizeof(st));
+    AEGIS_CHECK(st.abi_version == AEGIS_KMDF_ABI_VERSION);
+    AEGIS_CHECK(st.is_write_blocked == 1);
+    AEGIS_CHECK(st.blocked_write_count == ctx.blocked_write_count);
+
+    AegisKmdfSetPolicyPayload set_rw{AEGIS_KMDF_POLICY_MAGIC, 0, {0, 0, 0}};
+    AEGIS_CHECK(
+        aegis_kmdf_handle_control_ioctl(
+            &ctx,
+            AEGIS_IOCTL_FILTER_SET_POLICY,
+            reinterpret_cast<const uint8_t*>(&set_rw),
+            sizeof(set_rw),
+            nullptr,
+            0,
+            nullptr) == 0
+    );
+    AEGIS_CHECK(ctx.is_write_blocked == 0);
+
+    AegisKmdfSetPolicyPayload bad_magic{0xDEADBEEFU, 1, {0, 0, 0}};
+    AEGIS_CHECK(
+        aegis_kmdf_handle_control_ioctl(
+            &ctx,
+            AEGIS_IOCTL_FILTER_SET_POLICY,
+            reinterpret_cast<const uint8_t*>(&bad_magic),
+            sizeof(bad_magic),
+            nullptr,
+            0,
+            nullptr) == -1
+    );
+
+    AegisKmdfSetPolicyPayload set_ro{AEGIS_KMDF_POLICY_MAGIC, 1, {0, 0, 0}};
+    AEGIS_CHECK(
+        aegis_kmdf_handle_control_ioctl(
+            &boot_ctx,
+            AEGIS_IOCTL_FILTER_SET_POLICY,
+            reinterpret_cast<const uint8_t*>(&set_ro),
+            sizeof(set_ro),
+            nullptr,
+            0,
+            nullptr) == -3
+    );
+
     std::printf("test_kmdf_filter_logic: ALL PASSED\n");
     return 0;
 }

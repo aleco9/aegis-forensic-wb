@@ -1,10 +1,12 @@
 import type {
   AuditEntry,
   DaubertValidationReport,
+  DeviceSelfTestReport,
   EngineStatus,
   ExaminerProfile,
   MultiHashDigest,
   RawAcquisitionReport,
+  SmartHealthSnapshot,
   StorageDevice,
 } from "../types/forensics";
 
@@ -41,9 +43,20 @@ const fallbackDevices: StorageDevice[] = [
     model: "Apple Fabric NVMe System SSD",
     firmware_revision: "1.0",
     serial: "SYS-BOOT-0001",
+    hardware_identity: "S:SYS-BOOT-0001|549755813888",
+    identity_persistable: true,
+    policy_remembered: false,
     bus_type: "NVME",
     size_bytes: 512 * 1024 * 1024 * 1024,
     sector_size: 4096,
+    physical_sector_size: 4096,
+    sector_alignment: "4Kn",
+    partition_style: "GPT",
+    partition_count: 3,
+    partitions_summary: "P1:APFS(500GB), P2:Recovery(5GB), P3:EFI(512MB)",
+    bridge_type: "Direct NVMe",
+    hpa_dco_status: "N/A_NVME",
+    kernel_filter_active: false,
     state: "TRUSTED_SYSTEM",
     is_boot_disk: true,
     is_ssd: true,
@@ -60,11 +73,22 @@ const fallbackDevices: StorageDevice[] = [
     device_path: "/tmp/aegis/virt_usb_evidence.img",
     vendor: "Aegis Virtual Lab",
     model: "Aegis Virtual USB Witness Media",
-    firmware_revision: "1.0",
+    firmware_revision: "1.1",
     serial: "AEGIS-VSN-USB-01",
+    hardware_identity: "S:AEGIS-VSN-USB-01|262144",
+    identity_persistable: true,
+    policy_remembered: false,
     bus_type: "USB",
     size_bytes: 262144,
     sector_size: 512,
+    physical_sector_size: 512,
+    sector_alignment: "512n",
+    partition_style: "RAW",
+    partition_count: 0,
+    partitions_summary: "Virtual Witness Image",
+    bridge_type: "Virtual USB Bridge",
+    hpa_dco_status: "UNKNOWN_USB_BRIDGE",
+    kernel_filter_active: false,
     state: "WRITE_BLOCKED",
     is_boot_disk: false,
     is_ssd: false,
@@ -81,11 +105,22 @@ const fallbackDevices: StorageDevice[] = [
     device_path: "/tmp/aegis/virt_sata_evidence.img",
     vendor: "Aegis Virtual Lab",
     model: "Aegis Virtual SATA Witness HDD (HPA Flag)",
-    firmware_revision: "1.0",
+    firmware_revision: "1.1",
     serial: "AEGIS-VSN-SATA-01",
+    hardware_identity: "S:AEGIS-VSN-SATA-01|524288",
+    identity_persistable: true,
+    policy_remembered: false,
     bus_type: "SATA",
     size_bytes: 524288,
     sector_size: 512,
+    physical_sector_size: 4096,
+    sector_alignment: "512e",
+    partition_style: "MBR",
+    partition_count: 1,
+    partitions_summary: "P1:NTFS(512KB)",
+    bridge_type: "Virtual SATA AHCI",
+    hpa_dco_status: "HPA_DETECTED",
+    kernel_filter_active: false,
     state: "WRITE_BLOCKED",
     is_boot_disk: false,
     is_ssd: false,
@@ -102,11 +137,22 @@ const fallbackDevices: StorageDevice[] = [
     device_path: "/tmp/aegis/virt_nvme_evidence.img",
     vendor: "Aegis Virtual Lab",
     model: "Aegis Virtual NVMe Witness SSD",
-    firmware_revision: "1.0",
+    firmware_revision: "1.1",
     serial: "AEGIS-VSN-NVME-01",
+    hardware_identity: "S:AEGIS-VSN-NVME-01|262144",
+    identity_persistable: true,
+    policy_remembered: false,
     bus_type: "NVME",
     size_bytes: 262144,
     sector_size: 512,
+    physical_sector_size: 4096,
+    sector_alignment: "512e",
+    partition_style: "GPT",
+    partition_count: 1,
+    partitions_summary: "P1:EXT4(256KB)",
+    bridge_type: "Virtual NVMe PCIe",
+    hpa_dco_status: "N/A_NVME",
+    kernel_filter_active: false,
     state: "WRITE_BLOCKED",
     is_boot_disk: false,
     is_ssd: true,
@@ -146,15 +192,24 @@ export const forensicsApi = {
     if (isTauriRuntime()) return tauriInvoke<EngineStatus>("get_status");
     return {
       platform: "web-preview",
-      version: "1.0.3",
+      version: "1.1.0",
       auto_block_new_devices: fallbackAutoBlock,
       audit_chain_valid: true,
       audit_entry_count: fallbackAudit.length,
+      writes_refused_count: fallbackAudit.filter((e) => e.event_type === "COMMAND_REFUSED").length,
       protected_device_count: fallbackDevices.filter((d) => d.state === "WRITE_BLOCKED").length,
       authorized_destination_count: fallbackDevices.filter(
         (d) => d.state === "AUTHORIZED_DESTINATION"
       ).length,
       trusted_system_count: fallbackDevices.filter((d) => d.state === "TRUSTED_SYSTEM").length,
+      driver_health: {
+        platform: "web-preview",
+        driver_name: "aegis_virtual_hal",
+        driver_mode: "USER_MODE_PREVIEW",
+        abi_version: "1.1",
+        os_version: "Browser Preview",
+        kernel_protection_active: false,
+      },
       examiner: fallbackExaminer,
     };
   },
@@ -177,13 +232,15 @@ export const forensicsApi = {
   async authorizeDestination(
     deviceId: string,
     justification: string,
-    confirmationToken: string
+    confirmationToken: string,
+    rememberPolicy = false
   ): Promise<StorageDevice> {
     if (isTauriRuntime()) {
       return tauriInvoke<StorageDevice>("authorize_destination", {
         deviceId,
         justification,
         confirmationToken,
+        rememberPolicy,
       });
     }
     const dev = fallbackDevices.find((d) => d.device_id === deviceId);
@@ -196,7 +253,53 @@ export const forensicsApi = {
     }
     dev.state = "AUTHORIZED_DESTINATION";
     dev.last_authorization_reason = justification.trim();
+    dev.policy_remembered = Boolean(rememberPolicy && dev.identity_persistable);
     return { ...dev };
+  },
+
+  async verifyDeviceWriteBlock(deviceId: string): Promise<DeviceSelfTestReport> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<DeviceSelfTestReport>("verify_device_write_block", { deviceId });
+    }
+    const dev = fallbackDevices.find((d) => d.device_id === deviceId);
+    if (!dev) throw new Error("Device not found");
+    const passed = dev.state === "WRITE_BLOCKED";
+    return {
+      device_id: dev.device_id,
+      hardware_identity: dev.hardware_identity ?? `EPHEMERAL:${dev.device_id}`,
+      is_virtual: dev.is_virtual,
+      passed,
+      os_read_only_verified: passed,
+      write_probe_refused: passed,
+      lba0_read_verified: true,
+      os_error_code: passed ? 19 : 0,
+      lba0_hex_preview: "EB 52 90 4E 54 46 53 20 20 20 20 00 02 08 00 00",
+      detail_es: passed
+        ? "Auto-prueba forense APROBADA: lectura LBA 0 íntegra y escritura rechazada por el SO."
+        : "Auto-prueba forense FALLIDA: el medio permite escritura actualmente.",
+      detail_en: passed
+        ? "Forensic self-test PASSED: LBA 0 read intact and write refused by OS."
+        : "Forensic self-test FAILED: media currently allows writes.",
+      timestamp: { utc: new Date().toISOString(), local: new Date().toLocaleString() },
+    };
+  },
+
+  async readDeviceSmart(deviceId: string): Promise<SmartHealthSnapshot> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<SmartHealthSnapshot>("read_device_smart", { deviceId });
+    }
+    const dev = fallbackDevices.find((d) => d.device_id === deviceId);
+    if (!dev) throw new Error("Device not found");
+    return {
+      device_id: dev.device_id,
+      available: true,
+      predict_failure: false,
+      temperature_celsius: 32,
+      health_status: "HEALTHY",
+      detail_es: "Telemetría SMART en modo estrictamente pasivo (solo lectura).",
+      detail_en: "SMART telemetry in strictly passive read-only mode.",
+      timestamp: { utc: new Date().toISOString(), local: new Date().toLocaleString() },
+    };
   },
 
   async blockAllExternal(): Promise<number> {
@@ -206,6 +309,7 @@ export const forensicsApi = {
       if (!d.is_boot_disk) {
         d.state = "WRITE_BLOCKED";
         d.last_authorization_reason = null;
+        d.policy_remembered = false;
         n += 1;
       }
     }

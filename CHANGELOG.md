@@ -4,6 +4,18 @@ All notable changes to **Aegis Forensic Write Blocker (`aegis-forensic-wb`)** ar
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-25
+
+### Fixed & Improved (macOS APFS Consolidation, Native Elevation & Intuitive UX)
+- **macOS APFS System Container Consolidation & Disk Image Filtering (`native/macos/diskarb_hal.cpp`, `native/CMakeLists.txt`)**:
+  - Consolidated all internal macOS APFS system volumes (`/`, `/System/Volumes/*`, `/private/var/vm`, `Apple Fabric` / internal disks) into a single `TRUSTED_SYSTEM` drive (`disk0`), eliminating false red `UNPROTECTED` alerts on internal system mounts.
+  - Filtered out mounted virtual `.dmg` installer Disk Images (`Disk Image` / `Virtual Interface`) so they do not clutter the physical evidence topology, and enriched external `/Volumes/*` descriptors with volume labels, filesystem types, and USB brand inference.
+- **Native macOS Touch ID / Administrator Elevation Fallback (`native/macos/diskarb_hal.cpp`)**:
+  - Added safe `osascript` elevation via `posix_spawn` (no shell interpolation, strict `/Volumes/` prefix & control-character validation, skipped in `CI` / `AEGIS_NONINTERACTIVE`) so users launching from `/Applications` can write-block external USB volumes with Touch ID / Administrator authorization while strictly refusing any write-block toggle on internal macOS system volumes.
+- **Intuitive UX Redesign (`desktop/src/App.tsx`, `desktop/src/i18n/translations.ts`, `desktop/src/services/api.ts`)**:
+  - Separated real hardware from Lab Simulation (`showSimulation` OFF by default) with a dedicated toolbar toggle and notice banner when simulation mode is enabled.
+  - Added a clear Empty State with a 3-step visual guide when no external USB/drive is connected, a dedicated non-alarming **Internal Computer Disk** section (`TRUSTED_SYSTEM`), plain-language ES/EN labels and Inspector summaries, and a compact expandable SSD Garbage Collection forensic note.
+
 ## [1.1.0] - 2026-12-25
 
 ### Added & Improved (Competitive Hardening & Master-Detail DFIR Console)

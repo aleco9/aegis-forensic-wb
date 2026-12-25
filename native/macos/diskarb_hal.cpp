@@ -17,9 +17,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 extern char** environ;
 
@@ -39,12 +43,128 @@ std::string cfstring_to_std(CFStringRef cf) {
     return "";
 }
 
+std::string trim_whitespace(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+std::string to_lower_ascii(const std::string& s) {
+    std::string out = s;
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+std::string dict_get_string(CFDictionaryRef desc, CFStringRef key) {
+    if (!desc || !key) return "";
+    CFStringRef val = static_cast<CFStringRef>(CFDictionaryGetValue(desc, key));
+    return trim_whitespace(cfstring_to_std(val));
+}
+
+bool dict_get_int64(CFDictionaryRef desc, CFStringRef key, int64_t* out_val) {
+    if (!desc || !key || !out_val) return false;
+    CFNumberRef num = static_cast<CFNumberRef>(CFDictionaryGetValue(desc, key));
+    if (!num) return false;
+    return CFNumberGetValue(num, kCFNumberSInt64Type, out_val);
+}
+
+bool is_internal_mount_path(const char* mnt_on) {
+    if (!mnt_on) return false;
+    return std::strcmp(mnt_on, "/") == 0 ||
+           std::strncmp(mnt_on, "/System/Volumes/", 16) == 0 ||
+           std::strncmp(mnt_on, "/private/var/vm", 15) == 0;
+}
+
+bool is_virtual_disk_image(CFDictionaryRef desc) {
+    if (!desc) return false;
+    std::string proto = dict_get_string(desc, kDADiskDescriptionDeviceProtocolKey);
+    if (proto == "Disk Image" || proto == "Virtual Interface") {
+        return true;
+    }
+    std::string model = dict_get_string(desc, kDADiskDescriptionDeviceModelKey);
+    if (model == "Disk Image") {
+        return true;
+    }
+    return false;
+}
+
+bool is_internal_da_disk(CFDictionaryRef desc) {
+    if (!desc) return false;
+    CFBooleanRef is_internal = static_cast<CFBooleanRef>(
+        CFDictionaryGetValue(desc, kDADiskDescriptionDeviceInternalKey)
+    );
+    if (is_internal && CFBooleanGetValue(is_internal)) {
+        return true;
+    }
+    std::string proto = dict_get_string(desc, kDADiskDescriptionDeviceProtocolKey);
+    if (proto == "Apple Fabric") {
+        return true;
+    }
+    return false;
+}
+
+std::string infer_vendor_from_model(const std::string& model) {
+    const std::string lower = to_lower_ascii(model);
+    struct BrandEntry {
+        const char* needle;
+        const char* display;
+    };
+    static constexpr BrandEntry kBrands[] = {
+        {"sandisk", "SanDisk"},
+        {"kingston", "Kingston"},
+        {"samsung", "Samsung"},
+        {"crucial", "Crucial"},
+        {"western digital", "Western Digital"},
+        {"wd", "WD"},
+        {"seagate", "Seagate"},
+        {"lexar", "Lexar"},
+        {"toshiba", "Toshiba"},
+        {"adata", "ADATA"},
+        {"transcend", "Transcend"},
+        {"pny", "PNY"},
+        {"corsair", "Corsair"},
+        {"lacie", "LaCie"},
+    };
+    for (const auto& b : kBrands) {
+        if (lower.find(b.needle) != std::string::npos) {
+            return b.display;
+        }
+    }
+    return "";
+}
+
+bool is_safe_volumes_mount_point(const std::string& mount_point) {
+    if (mount_point.size() <= 9 || mount_point.compare(0, 9, "/Volumes/") != 0) {
+        return false;
+    }
+    for (char ch : mount_point) {
+        unsigned char uc = static_cast<unsigned char>(ch);
+        if (uc < 0x20 || uc == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_noninteractive_env() {
+    const char* ci = std::getenv("CI");
+    if (ci && ci[0] != '\0') return true;
+    const char* noninteractive = std::getenv("AEGIS_NONINTERACTIVE");
+    if (noninteractive && noninteractive[0] != '\0') return true;
+    return false;
+}
+
 uint8_t detect_bus_type(CFDictionaryRef desc) {
     if (!desc) return AEGIS_BUS_UNKNOWN;
-    CFStringRef proto = static_cast<CFStringRef>(
-        CFDictionaryGetValue(desc, kDADiskDescriptionDeviceProtocolKey)
-    );
-    std::string p = cfstring_to_std(proto);
+    std::string p = dict_get_string(desc, kDADiskDescriptionDeviceProtocolKey);
     if (p.find("USB") != std::string::npos) return AEGIS_BUS_USB;
     if (p.find("SATA") != std::string::npos || p.find("ATA") != std::string::npos) return AEGIS_BUS_SATA;
     if (p.find("NVMe") != std::string::npos || p.find("PCI") != std::string::npos || p.find("Apple Fabric") != std::string::npos) {
@@ -58,6 +178,54 @@ std::string format_alignment(uint32_t logical_sz, uint32_t physical_sz) {
     if (logical_sz == 512 && physical_sz >= 4096) return "512e";
     if (logical_sz == 512) return "512n";
     return std::to_string(logical_sz) + "B";
+}
+
+void merge_internal_metadata(AegisDeviceDescriptor& internal_dev, CFDictionaryRef desc) {
+    if (!desc) return;
+
+    uint8_t bus = detect_bus_type(desc);
+    if (bus != AEGIS_BUS_UNKNOWN) {
+        internal_dev.bus_type = bus;
+        if (bus == AEGIS_BUS_NVME) {
+            copy_cstr(internal_dev.hpa_dco_status, sizeof(internal_dev.hpa_dco_status), "N/A_NVME");
+        }
+    }
+
+    std::string proto_str = dict_get_string(desc, kDADiskDescriptionDeviceProtocolKey);
+    if (!proto_str.empty()) {
+        copy_cstr(internal_dev.bridge_type, sizeof(internal_dev.bridge_type), proto_str);
+    }
+
+    std::string vendor_str = dict_get_string(desc, kDADiskDescriptionDeviceVendorKey);
+    if (!vendor_str.empty()) {
+        copy_cstr(internal_dev.vendor, sizeof(internal_dev.vendor), vendor_str);
+    }
+
+    std::string rev_str = dict_get_string(desc, kDADiskDescriptionDeviceRevisionKey);
+    if (!rev_str.empty()) {
+        copy_cstr(internal_dev.firmware_revision, sizeof(internal_dev.firmware_revision), rev_str);
+    }
+
+    std::string model_str = dict_get_string(desc, kDADiskDescriptionDeviceModelKey);
+    if (!model_str.empty()) {
+        copy_cstr(internal_dev.model, sizeof(internal_dev.model), model_str);
+    }
+
+    int64_t bsz = 0;
+    if (dict_get_int64(desc, kDADiskDescriptionMediaBlockSizeKey, &bsz) && bsz > 0) {
+        internal_dev.sector_size = static_cast<uint32_t>(bsz);
+        internal_dev.physical_sector_size = internal_dev.sector_size;
+        copy_cstr(
+            internal_dev.sector_alignment,
+            sizeof(internal_dev.sector_alignment),
+            format_alignment(internal_dev.sector_size, internal_dev.physical_sector_size)
+        );
+    }
+
+    int64_t sz = 0;
+    if (dict_get_int64(desc, kDADiskDescriptionMediaSizeKey, &sz) && sz > 0) {
+        internal_dev.size_bytes = std::max(internal_dev.size_bytes, static_cast<uint64_t>(sz));
+    }
 }
 
 } // namespace
@@ -81,115 +249,257 @@ extern "C" int aegis_hal_enumerate_devices(
     }
 
     DASessionRef session = DASessionCreate(kCFAllocatorDefault);
-    size_t written = 0;
 
-    for (int i = 0; i < mount_count && written < max_count; ++i) {
+    bool has_internal = false;
+    uint32_t internal_volume_count = 0;
+    AegisDeviceDescriptor internal_dev{};
+    std::memset(&internal_dev, 0, sizeof(internal_dev));
+
+    std::vector<AegisDeviceDescriptor> external_devs;
+
+    for (int i = 0; i < mount_count; ++i) {
         const char* mnt_from = mounts[i].f_mntfromname;
         const char* mnt_on = mounts[i].f_mntonname;
         if (!mnt_from || std::strncmp(mnt_from, "/dev/disk", 9) != 0) {
             continue;
         }
 
-        AegisDeviceDescriptor& d = out_buf[written];
+        const char* bsd_name = mnt_from + 5; // strip "/dev/"
+        DADiskRef disk = nullptr;
+        CFDictionaryRef desc = nullptr;
+        DADiskRef whole_disk = nullptr;
+        CFDictionaryRef whole_desc = nullptr;
+
+        if (session) {
+            disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd_name);
+            if (disk) {
+                desc = DADiskCopyDescription(disk);
+                whole_disk = DADiskCopyWholeDisk(disk);
+                if (whole_disk) {
+                    whole_desc = DADiskCopyDescription(whole_disk);
+                }
+            }
+        }
+
+        auto release_da = [&]() {
+            if (whole_desc) CFRelease(whole_desc);
+            if (whole_disk) CFRelease(whole_disk);
+            if (desc) CFRelease(desc);
+            if (disk) CFRelease(disk);
+        };
+
+        // Filter out virtual .dmg disk images and virtual interfaces
+        if (is_virtual_disk_image(desc) || is_virtual_disk_image(whole_desc)) {
+            release_da();
+            continue;
+        }
+
+        bool is_internal_system = is_internal_mount_path(mnt_on) ||
+                                  is_internal_da_disk(desc) ||
+                                  is_internal_da_disk(whole_desc);
+
+        uint64_t statfs_size = static_cast<uint64_t>(mounts[i].f_blocks) * static_cast<uint64_t>(mounts[i].f_bsize);
+
+        if (is_internal_system) {
+            if (!has_internal) {
+                has_internal = true;
+                copy_cstr(internal_dev.device_id, sizeof(internal_dev.device_id), "disk0");
+                copy_cstr(internal_dev.device_path, sizeof(internal_dev.device_path), "/dev/disk0");
+                copy_cstr(internal_dev.vendor, sizeof(internal_dev.vendor), "Apple");
+                copy_cstr(internal_dev.model, sizeof(internal_dev.model), "Apple Internal SSD");
+                copy_cstr(internal_dev.serial, sizeof(internal_dev.serial), "disk0");
+                internal_dev.bus_type = AEGIS_BUS_NVME;
+                internal_dev.sector_size = mounts[i].f_bsize > 0 ? static_cast<uint32_t>(mounts[i].f_bsize) : 4096;
+                internal_dev.physical_sector_size = internal_dev.sector_size;
+                copy_cstr(
+                    internal_dev.sector_alignment,
+                    sizeof(internal_dev.sector_alignment),
+                    format_alignment(internal_dev.sector_size, internal_dev.physical_sector_size)
+                );
+                copy_cstr(internal_dev.partition_style, sizeof(internal_dev.partition_style), "APFS/GPT");
+                copy_cstr(
+                    internal_dev.partitions_summary,
+                    sizeof(internal_dev.partitions_summary),
+                    "APFS System Container (Macintosh HD, Data, Preboot, VM, Update)"
+                );
+                copy_cstr(internal_dev.bridge_type, sizeof(internal_dev.bridge_type), "Apple Fabric");
+                copy_cstr(internal_dev.hpa_dco_status, sizeof(internal_dev.hpa_dco_status), "N/A_NVME");
+                internal_dev.is_read_only = 0;
+                internal_dev.is_boot_disk = 1;
+                internal_dev.is_ssd = 1;
+                internal_dev.smart_supported = 1;
+                copy_cstr(internal_dev.mount_point, sizeof(internal_dev.mount_point), "/ (macOS System)");
+            }
+
+            ++internal_volume_count;
+            internal_dev.size_bytes = std::max(internal_dev.size_bytes, statfs_size);
+            merge_internal_metadata(internal_dev, desc);
+            merge_internal_metadata(internal_dev, whole_desc);
+
+            release_da();
+            continue;
+        }
+
+        // External physical drive
+        AegisDeviceDescriptor d{};
         std::memset(&d, 0, sizeof(d));
 
-        const char* bsd_name = mnt_from + 5; // strip "/dev/"
         copy_cstr(d.device_id, sizeof(d.device_id), bsd_name);
         copy_cstr(d.device_path, sizeof(d.device_path), mnt_from);
-        copy_cstr(d.mount_point, sizeof(d.mount_point), mnt_on ? mnt_on : "");
         d.sector_size = mounts[i].f_bsize > 0 ? static_cast<uint32_t>(mounts[i].f_bsize) : 4096;
         d.physical_sector_size = d.sector_size;
         copy_cstr(d.sector_alignment, sizeof(d.sector_alignment), format_alignment(d.sector_size, d.physical_sector_size));
         copy_cstr(d.partition_style, sizeof(d.partition_style), "APFS/GPT");
         d.partition_count = 1;
         copy_cstr(d.partitions_summary, sizeof(d.partitions_summary), mounts[i].f_fstypename);
-        d.size_bytes = static_cast<uint64_t>(mounts[i].f_blocks) * static_cast<uint64_t>(mounts[i].f_bsize);
+        d.size_bytes = statfs_size;
         d.is_read_only = (mounts[i].f_flags & MNT_RDONLY) ? 1 : 0;
-        d.is_boot_disk = (mnt_on && std::strcmp(mnt_on, "/") == 0) ? 1 : 0;
+        d.is_boot_disk = 0;
         d.bus_type = AEGIS_BUS_UNKNOWN;
         copy_cstr(d.model, sizeof(d.model), "macOS Block Volume");
         copy_cstr(d.serial, sizeof(d.serial), bsd_name);
         copy_cstr(d.bridge_type, sizeof(d.bridge_type), "IOKit Storage");
         copy_cstr(d.hpa_dco_status, sizeof(d.hpa_dco_status), "UNVERIFIED");
 
-        if (session) {
-            DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd_name);
-            if (disk) {
-                CFDictionaryRef desc = DADiskCopyDescription(disk);
-                if (desc) {
-                    d.bus_type = detect_bus_type(desc);
-                    CFStringRef proto = static_cast<CFStringRef>(
-                        CFDictionaryGetValue(desc, kDADiskDescriptionDeviceProtocolKey)
-                    );
-                    std::string proto_str = cfstring_to_std(proto);
-                    if (!proto_str.empty()) {
-                        copy_cstr(d.bridge_type, sizeof(d.bridge_type), proto_str);
-                    }
-                    CFStringRef vendor = static_cast<CFStringRef>(
-                        CFDictionaryGetValue(desc, kDADiskDescriptionDeviceVendorKey)
-                    );
-                    std::string vendor_str = cfstring_to_std(vendor);
-                    if (!vendor_str.empty()) {
-                        copy_cstr(d.vendor, sizeof(d.vendor), vendor_str);
-                    }
-                    CFStringRef rev = static_cast<CFStringRef>(
-                        CFDictionaryGetValue(desc, kDADiskDescriptionDeviceRevisionKey)
-                    );
-                    std::string rev_str = cfstring_to_std(rev);
-                    if (!rev_str.empty()) {
-                        copy_cstr(d.firmware_revision, sizeof(d.firmware_revision), rev_str);
-                    }
-                    CFStringRef model = static_cast<CFStringRef>(
-                        CFDictionaryGetValue(desc, kDADiskDescriptionDeviceModelKey)
-                    );
-                    std::string model_str = cfstring_to_std(model);
-                    if (!model_str.empty()) {
-                        copy_cstr(d.model, sizeof(d.model), model_str);
-                    }
-                    CFNumberRef block_sz = static_cast<CFNumberRef>(
-                        CFDictionaryGetValue(desc, kDADiskDescriptionMediaBlockSizeKey)
-                    );
-                    if (block_sz) {
-                        int64_t bsz = 0;
-                        if (CFNumberGetValue(block_sz, kCFNumberSInt64Type, &bsz) && bsz > 0) {
-                            d.sector_size = static_cast<uint32_t>(bsz);
-                            d.physical_sector_size = d.sector_size;
-                            copy_cstr(d.sector_alignment, sizeof(d.sector_alignment), format_alignment(d.sector_size, d.physical_sector_size));
-                        }
-                    }
-                    CFNumberRef media_size = static_cast<CFNumberRef>(
-                        CFDictionaryGetValue(desc, kDADiskDescriptionMediaSizeKey)
-                    );
-                    if (media_size) {
-                        int64_t sz = 0;
-                        if (CFNumberGetValue(media_size, kCFNumberSInt64Type, &sz) && sz > 0) {
-                            d.size_bytes = static_cast<uint64_t>(sz);
-                        }
-                    }
-                    CFBooleanRef is_writable = static_cast<CFBooleanRef>(
-                        CFDictionaryGetValue(desc, kDADiskDescriptionMediaWritableKey)
-                    );
-                    if (is_writable && !CFBooleanGetValue(is_writable)) {
-                        d.is_read_only = 1;
-                    }
-                    if (d.bus_type == AEGIS_BUS_USB) {
-                        copy_cstr(d.hpa_dco_status, sizeof(d.hpa_dco_status), "UNKNOWN_USB_BRIDGE");
-                    } else if (d.bus_type == AEGIS_BUS_NVME) {
-                        d.is_ssd = 1;
-                        d.smart_supported = 1;
-                        copy_cstr(d.hpa_dco_status, sizeof(d.hpa_dco_status), "N/A_NVME");
-                    }
-                    CFRelease(desc);
-                }
-                CFRelease(disk);
+        std::string vendor_str;
+        std::string model_str;
+        std::string vol_name;
+
+        if (desc) {
+            d.bus_type = detect_bus_type(desc);
+            std::string proto_str = dict_get_string(desc, kDADiskDescriptionDeviceProtocolKey);
+            if (!proto_str.empty()) {
+                copy_cstr(d.bridge_type, sizeof(d.bridge_type), proto_str);
+            }
+            vendor_str = dict_get_string(desc, kDADiskDescriptionDeviceVendorKey);
+            model_str = dict_get_string(desc, kDADiskDescriptionDeviceModelKey);
+            vol_name = dict_get_string(desc, kDADiskDescriptionVolumeNameKey);
+
+            std::string rev_str = dict_get_string(desc, kDADiskDescriptionDeviceRevisionKey);
+            if (!rev_str.empty()) {
+                copy_cstr(d.firmware_revision, sizeof(d.firmware_revision), rev_str);
+            }
+
+            int64_t bsz = 0;
+            if (dict_get_int64(desc, kDADiskDescriptionMediaBlockSizeKey, &bsz) && bsz > 0) {
+                d.sector_size = static_cast<uint32_t>(bsz);
+                d.physical_sector_size = d.sector_size;
+                copy_cstr(d.sector_alignment, sizeof(d.sector_alignment), format_alignment(d.sector_size, d.physical_sector_size));
+            }
+            int64_t sz = 0;
+            if (dict_get_int64(desc, kDADiskDescriptionMediaSizeKey, &sz) && sz > 0) {
+                d.size_bytes = static_cast<uint64_t>(sz);
+            }
+            CFBooleanRef is_writable = static_cast<CFBooleanRef>(
+                CFDictionaryGetValue(desc, kDADiskDescriptionMediaWritableKey)
+            );
+            if (is_writable && !CFBooleanGetValue(is_writable)) {
+                d.is_read_only = 1;
             }
         }
 
-        written++;
+        if (whole_desc) {
+            if (d.bus_type == AEGIS_BUS_UNKNOWN) {
+                d.bus_type = detect_bus_type(whole_desc);
+            }
+            if (vendor_str.empty()) {
+                vendor_str = dict_get_string(whole_desc, kDADiskDescriptionDeviceVendorKey);
+            }
+            if (model_str.empty()) {
+                model_str = dict_get_string(whole_desc, kDADiskDescriptionDeviceModelKey);
+            }
+            if (d.firmware_revision[0] == '\0') {
+                std::string rev_str = dict_get_string(whole_desc, kDADiskDescriptionDeviceRevisionKey);
+                if (!rev_str.empty()) {
+                    copy_cstr(d.firmware_revision, sizeof(d.firmware_revision), rev_str);
+                }
+            }
+        }
+
+        if (!model_str.empty()) {
+            copy_cstr(d.model, sizeof(d.model), model_str);
+        }
+
+        if (vendor_str.empty() || to_lower_ascii(vendor_str) == "usb") {
+            std::string inferred = infer_vendor_from_model(model_str);
+            if (!inferred.empty()) {
+                vendor_str = inferred;
+            }
+        }
+        if (!vendor_str.empty()) {
+            copy_cstr(d.vendor, sizeof(d.vendor), vendor_str);
+        }
+
+        if (d.bus_type == AEGIS_BUS_USB) {
+            copy_cstr(d.hpa_dco_status, sizeof(d.hpa_dco_status), "UNKNOWN_USB_BRIDGE");
+        } else if (d.bus_type == AEGIS_BUS_NVME) {
+            d.is_ssd = 1;
+            d.smart_supported = 1;
+            copy_cstr(d.hpa_dco_status, sizeof(d.hpa_dco_status), "N/A_NVME");
+        }
+
+        // Format external mount point as "/Volumes/<Name> [<VolumeName> · <fs>]" when available
+        std::string mount_display = mnt_on ? mnt_on : "";
+        std::string fs_type = trim_whitespace(mounts[i].f_fstypename);
+        if (mount_display.compare(0, 9, "/Volumes/") == 0) {
+            if (!vol_name.empty() && !fs_type.empty()) {
+                mount_display += " [" + vol_name + " \xC2\xB7 " + fs_type + "]";
+            } else if (!vol_name.empty()) {
+                mount_display += " [" + vol_name + "]";
+            } else if (!fs_type.empty()) {
+                mount_display += " [" + fs_type + "]";
+            }
+        }
+        copy_cstr(d.mount_point, sizeof(d.mount_point), mount_display);
+
+        external_devs.push_back(d);
+        release_da();
+    }
+
+    if (has_internal) {
+        if (session) {
+            DADiskRef disk0 = DADiskCreateFromBSDName(kCFAllocatorDefault, session, "disk0");
+            if (disk0) {
+                CFDictionaryRef disk0_desc = DADiskCopyDescription(disk0);
+                if (disk0_desc) {
+                    merge_internal_metadata(internal_dev, disk0_desc);
+                    CFRelease(disk0_desc);
+                }
+                CFRelease(disk0);
+            }
+        }
+        if (internal_dev.vendor[0] == '\0') {
+            copy_cstr(internal_dev.vendor, sizeof(internal_dev.vendor), "Apple");
+        }
+        if (internal_dev.bus_type == AEGIS_BUS_UNKNOWN) {
+            internal_dev.bus_type = AEGIS_BUS_NVME;
+        }
+        internal_dev.is_boot_disk = 1;
+        internal_dev.is_read_only = 0;
+        internal_dev.is_ssd = 1;
+        internal_dev.smart_supported = 1;
+        internal_dev.partition_count = internal_volume_count;
+        copy_cstr(internal_dev.device_id, sizeof(internal_dev.device_id), "disk0");
+        copy_cstr(internal_dev.device_path, sizeof(internal_dev.device_path), "/dev/disk0");
+        copy_cstr(internal_dev.mount_point, sizeof(internal_dev.mount_point), "/ (macOS System)");
+        copy_cstr(
+            internal_dev.partitions_summary,
+            sizeof(internal_dev.partitions_summary),
+            "APFS System Container (Macintosh HD, Data, Preboot, VM, Update)"
+        );
     }
 
     if (session) {
         CFRelease(session);
+    }
+
+    size_t written = 0;
+    if (has_internal && written < max_count) {
+        out_buf[written++] = internal_dev;
+    }
+    for (const auto& ext : external_devs) {
+        if (written >= max_count) break;
+        out_buf[written++] = ext;
     }
 
     return static_cast<int>(written);
@@ -229,13 +539,20 @@ extern "C" int aegis_hal_set_read_only(
         return -1;
     }
 
+    // Immediate refusal for internal macOS boot SSD (/dev/disk0 or its slices)
+    if (std::strcmp(device_path, "/dev/disk0") == 0 ||
+        std::strncmp(device_path, "/dev/disk0s", 11) == 0) {
+        copy_cstr(err_buf, err_buf_len, "Safety violation: cannot toggle write-block on internal macOS system volume");
+        return -3;
+    }
+
     std::string mount_point;
     struct statfs* mounts = nullptr;
     int mount_count = getmntinfo(&mounts, MNT_NOWAIT);
     for (int i = 0; i < mount_count; ++i) {
         if (std::strcmp(mounts[i].f_mntfromname, device_path) == 0) {
-            if (std::strcmp(mounts[i].f_mntonname, "/") == 0) {
-                copy_cstr(err_buf, err_buf_len, "Safety violation: cannot toggle write-block on root boot volume '/'");
+            if (is_internal_mount_path(mounts[i].f_mntonname)) {
+                copy_cstr(err_buf, err_buf_len, "Safety violation: cannot toggle write-block on internal macOS system volume");
                 return -3;
             }
             mount_point = mounts[i].f_mntonname;
@@ -243,13 +560,27 @@ extern "C" int aegis_hal_set_read_only(
         }
     }
 
-    if (geteuid() != 0) {
-        copy_cstr(
-            err_buf,
-            err_buf_len,
-            "macOS DiskArbitration read-only remount (rdonly,noatime) requires root privileges via LaunchDaemon"
-        );
-        return -4;
+    // Query DiskArbitration to refuse any internal or Apple Fabric device
+    DASessionRef session = DASessionCreate(kCFAllocatorDefault);
+    if (session) {
+        const char* bsd_name = device_path + 5;
+        DADiskRef disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd_name);
+        if (disk) {
+            CFDictionaryRef desc = DADiskCopyDescription(disk);
+            DADiskRef whole_disk = DADiskCopyWholeDisk(disk);
+            CFDictionaryRef whole_desc = whole_disk ? DADiskCopyDescription(whole_disk) : nullptr;
+            bool is_internal = is_internal_da_disk(desc) || is_internal_da_disk(whole_desc);
+            if (whole_desc) CFRelease(whole_desc);
+            if (whole_disk) CFRelease(whole_disk);
+            if (desc) CFRelease(desc);
+            CFRelease(disk);
+            if (is_internal) {
+                CFRelease(session);
+                copy_cstr(err_buf, err_buf_len, "Safety violation: cannot toggle write-block on internal macOS system volume");
+                return -3;
+            }
+        }
+        CFRelease(session);
     }
 
     if (mount_point.empty()) {
@@ -257,27 +588,75 @@ extern "C" int aegis_hal_set_read_only(
         return -5;
     }
 
-    // Privileged safe posix_spawn (no shell) calling /sbin/mount -u -o rdonly,noatime <mount_point>
     const char* opts = enable_ro ? "rdonly,noatime" : "rw";
-    char* argv[] = {
-        const_cast<char*>("/sbin/mount"),
-        const_cast<char*>("-u"),
-        const_cast<char*>("-o"),
-        const_cast<char*>(opts),
-        const_cast<char*>(mount_point.c_str()),
-        nullptr
-    };
-    pid_t pid = 0;
-    int rc = posix_spawn(&pid, "/sbin/mount", nullptr, nullptr, argv, environ);
-    if (rc != 0) {
-        copy_cstr(err_buf, err_buf_len, "posix_spawn(/sbin/mount) failed on macOS HAL");
-        return -6;
-    }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        copy_cstr(err_buf, err_buf_len, "/sbin/mount -u remount returned non-zero exit status");
-        return -7;
+
+    if (geteuid() != 0) {
+        if (is_noninteractive_env()) {
+            copy_cstr(
+                err_buf,
+                err_buf_len,
+                "macOS DiskArbitration read-only remount (rdonly,noatime) requires root privileges (non-interactive mode)"
+            );
+            return -4;
+        }
+        if (!is_safe_volumes_mount_point(mount_point)) {
+            copy_cstr(
+                err_buf,
+                err_buf_len,
+                "Refusing privileged osascript remount for non-/Volumes or unsafe mount point"
+            );
+            return -4;
+        }
+
+        const char* script_body =
+            "do shell script \"/sbin/mount -u -o \" & quoted form of (item 1 of argv) & \" \" & quoted form of (item 2 of argv) with administrator privileges";
+        char* argv[] = {
+            const_cast<char*>("/usr/bin/osascript"),
+            const_cast<char*>("-e"),
+            const_cast<char*>("on run argv"),
+            const_cast<char*>("-e"),
+            const_cast<char*>(script_body),
+            const_cast<char*>("-e"),
+            const_cast<char*>("end run"),
+            const_cast<char*>("--"),
+            const_cast<char*>(opts),
+            const_cast<char*>(mount_point.c_str()),
+            nullptr
+        };
+        pid_t pid = 0;
+        int rc = posix_spawn(&pid, "/usr/bin/osascript", nullptr, nullptr, argv, environ);
+        if (rc != 0) {
+            copy_cstr(err_buf, err_buf_len, "posix_spawn(/usr/bin/osascript) failed on macOS HAL");
+            return -6;
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            copy_cstr(err_buf, err_buf_len, "macOS administrator authorization cancelled or /sbin/mount -u failed");
+            return -7;
+        }
+    } else {
+        // Privileged safe posix_spawn (no shell) calling /sbin/mount -u -o rdonly,noatime <mount_point>
+        char* argv[] = {
+            const_cast<char*>("/sbin/mount"),
+            const_cast<char*>("-u"),
+            const_cast<char*>("-o"),
+            const_cast<char*>(opts),
+            const_cast<char*>(mount_point.c_str()),
+            nullptr
+        };
+        pid_t pid = 0;
+        int rc = posix_spawn(&pid, "/sbin/mount", nullptr, nullptr, argv, environ);
+        if (rc != 0) {
+            copy_cstr(err_buf, err_buf_len, "posix_spawn(/sbin/mount) failed on macOS HAL");
+            return -6;
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            copy_cstr(err_buf, err_buf_len, "/sbin/mount -u remount returned non-zero exit status");
+            return -7;
+        }
     }
 
     int verified_ro = 0;

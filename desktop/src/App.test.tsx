@@ -2,48 +2,135 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import App from "./App";
 
-describe("Aegis Forensic Write Blocker Console", () => {
-  it("renders Spanish judicial terminology, contextual protection status, and device details", async () => {
+describe("Aegis Forensic Write Blocker Console v1.1.1", () => {
+  it("renders clean Empty State (0 external drives) and dedicated internal system disk section by default", async () => {
     render(<App />);
     expect(screen.getByText("Aegis Forensic Write Blocker")).toBeInTheDocument();
     expect(screen.getByText("Auto-Bloquear Nuevos Dispositivos")).toBeInTheDocument();
+
+    // Compact SSD Garbage Collection disclosure is visible and expandable
+    expect(
+      screen.getByText(/Nota pericial SSD\/NVMe: Ningún bloqueador por software detiene/i)
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Ver nota pericial completa"));
     expect(
       screen.getByText(/Advertencia Pericial Obligatoria — SSD \/ NVMe Garbage Collection/i)
     ).toBeInTheDocument();
 
     await waitFor(() => {
-      expect(screen.getAllByText(/Aegis Virtual USB Witness Media/i).length).toBeGreaterThan(0);
-      expect(screen.getByText(/Todos los Medios Externos Protegidos \(3\/3\)/i)).toBeInTheDocument();
+      // Calm status pill when 0 real external drives are connected
       expect(
-        screen.getByText(/Todo dispositivo que conectes a esta computadora quedará bloqueado/i)
+        screen.getByText("Sin USB / Discos Externos Conectados — Listo para Proteger")
       ).toBeInTheDocument();
-      expect(screen.getByText(/disco C:\\ o D:\\ según corresponda/i)).toBeInTheDocument();
-      expect(screen.getByText("Disco del Sistema (Excepción)")).toBeInTheDocument();
+      // Empty State card + 3 visual steps + Lab button
+      expect(
+        screen.getByText("No hay ningún USB ni disco externo conectado")
+      ).toBeInTheDocument();
+      expect(screen.getByText("1. Conecta tu USB o disco externo")).toBeInTheDocument();
+      expect(
+        screen.getByText("2. Queda protegido automáticamente en Solo Lectura")
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("3. Pulsa «Permitir Escritura» solo si necesitas guardar archivos en él")
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", {
+          name: /Probar con Discos Virtuales de Simulación \(Laboratorio\)/i,
+        })
+      ).toBeInTheDocument();
+
+      // Virtual witness drives are hidden by default
+      expect(screen.queryByText(/Aegis Virtual USB Witness Media/i)).not.toBeInTheDocument();
+
+      // Dedicated internal system disk section
+      expect(
+        screen.getByText("Disco Interno de esta Computadora (Excluido del bloqueo)")
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("DISCO DE TU COMPUTADORA (FUNCIONA NORMAL)")
+      ).toBeInTheDocument();
+      expect(screen.getByText("Apple Fabric NVMe System SSD")).toBeInTheDocument();
+
+      // Simplified 4 KPI cards
+      expect(screen.getByText("Disco de tu Computadora")).toBeInTheDocument();
+      expect(screen.getByText("Externos Protegidos (Solo Lectura)")).toBeInTheDocument();
+      expect(screen.getByText("Externos con Escritura Permitida")).toBeInTheDocument();
+      expect(screen.getByText("Intentos de Escritura Bloqueados")).toBeInTheDocument();
+
+      // DriverHealth footer with v1.1.1
+      expect(screen.getByText(/aegis_virtual_hal/i)).toBeInTheDocument();
+      expect(screen.getByText(/v1\.1\.1/i)).toBeInTheDocument();
     });
   });
 
   it("toggles between Spanish and English cleanly", async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getAllByText(/Aegis Virtual USB Witness Media/i).length).toBeGreaterThan(0);
+      expect(
+        screen.getByText("No hay ningún USB ni disco externo conectado")
+      ).toBeInTheDocument();
     });
+
     const toggleBtn = screen.getByLabelText("Toggle Language");
     fireEvent.click(toggleBtn);
+
     expect(screen.getByText("Auto-Block New Devices")).toBeInTheDocument();
-    expect(screen.getByText(/All External Media Protected \(3\/3\)/i)).toBeInTheDocument();
+    expect(
+      screen.getByText("No External Drives Connected — Ready to Protect")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("No USB or external drive is currently connected")
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("This Computer's Internal System Disk (Excluded from write-blocking)")
+    ).toBeInTheDocument();
+    expect(screen.getByText("Connected Devices")).toBeInTheDocument();
+    expect(screen.getByText("Forensic Self-Audit (NIST)")).toBeInTheDocument();
+    expect(screen.getByText("Hash Verifier & Safe Copy")).toBeInTheDocument();
   });
 
-  it("guides 2-step confirmation modal and activates emergency re-lock when destination is authorized", async () => {
+  it("enables Simulation Mode, runs 2-step unlock, emergency re-lock, live Self-Test, Read-Only SMART, and hides simulation", async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getAllByText("Autorizar Destino (L/E)").length).toBeGreaterThan(0);
+      expect(
+        screen.getByText("No hay ningún USB ni disco externo conectado")
+      ).toBeInTheDocument();
     });
-    fireEvent.click(screen.getAllByText("Autorizar Destino (L/E)")[0]);
+
+    // Enable Simulation Mode via toolbar toggle pill
+    fireEvent.click(
+      screen.getByRole("button", { name: /Modo Simulación \(3 discos de prueba\)/i })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Modo Simulación (Laboratorio) Activo")).toBeInTheDocument();
+      expect(screen.getAllByText(/Aegis Virtual USB Witness Media/i).length).toBeGreaterThan(0);
+      expect(screen.getByText(/Todos los Medios Externos Protegidos \(3\/3\)/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(/Este dispositivo está protegido en Solo Lectura/i)
+      ).toBeInTheDocument();
+    });
+
+    // Live Self-Test & Read-Only SMART in Device Inspector
+    fireEvent.click(screen.getByText("Verificar Bloqueo Real (Self-Test)"));
+    await waitFor(() => {
+      expect(screen.getByText("AUTO-PRUEBA APROBADA")).toBeInTheDocument();
+      expect(screen.getByText(/LBA 0: EB 52 90/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText("Leer SMART (Solo Lectura)"));
+    await waitFor(() => {
+      expect(screen.getByText(/SMART: HEALTHY/i)).toBeInTheDocument();
+      expect(screen.getByText(/Temperatura: 32°C/i)).toBeInTheDocument();
+    });
+
+    // 2-step confirmation modal for Permitir Escritura
+    fireEvent.click(screen.getAllByText("Permitir Escritura")[0]);
     expect(
-      screen.getByText(/Doble Confirmación Pericial — Autorizar Destino Lectura\/Escritura/i)
+      screen.getByText(/Confirmación en 2 Pasos — Permitir Escritura en Disco Externo/i)
     ).toBeInTheDocument();
 
-    const confirmBtn = screen.getByRole("button", { name: "Confirmar Autorización L/E" });
+    const confirmBtn = screen.getByRole("button", { name: "Confirmar y Permitir Escritura" });
     expect(confirmBtn).toBeDisabled();
 
     // Step 1: Use quick template button
@@ -51,7 +138,9 @@ describe("Aegis Forensic Write Blocker Console", () => {
     expect(confirmBtn).toBeDisabled();
 
     // Step 2: Enter exact confirmation code
-    const tokenInput = screen.getByPlaceholderText(/Escriba o pegue aquí el código mostrado arriba/i);
+    const tokenInput = screen.getByPlaceholderText(
+      /Escriba o pegue aquí el código mostrado arriba/i
+    );
     fireEvent.change(tokenInput, { target: { value: "AUTHORIZE-RW-virt-usb-01" } });
     expect(confirmBtn).toBeEnabled();
 
@@ -65,14 +154,22 @@ describe("Aegis Forensic Write Blocker Console", () => {
     await waitFor(() => {
       expect(screen.getByText(/Todos los Medios Externos Protegidos \(3\/3\)/i)).toBeInTheDocument();
     });
+
+    // Hide Simulation returns to clean Empty State
+    fireEvent.click(screen.getByRole("button", { name: "Ocultar Simulación" }));
+    await waitFor(() => {
+      expect(
+        screen.getByText("No hay ningún USB ni disco externo conectado")
+      ).toBeInTheDocument();
+    });
   });
 
   it("executes 3-stage Daubert validation wizard", async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getAllByText(/Aegis Virtual USB Witness Media/i).length).toBeGreaterThan(0);
+      expect(screen.getByText("Autotest y Certificación")).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByText("Validación Daubert / NIST CFTT"));
+    fireEvent.click(screen.getByText("Autotest y Certificación"));
     fireEvent.click(screen.getByText("Ejecutar Validación Empírica (Medio Testigo Virtual)"));
 
     await waitFor(() => {
@@ -82,12 +179,12 @@ describe("Aegis Forensic Write Blocker Console", () => {
     });
   });
 
-  it("computes multi-hash and acquires raw bitstream image in Tab 4", async () => {
+  it("computes multi-hash and acquires raw bitstream image in Hash & Safe Copy tab", async () => {
     render(<App />);
     await waitFor(() => {
-      expect(screen.getAllByText(/Aegis Virtual USB Witness Media/i).length).toBeGreaterThan(0);
+      expect(screen.getByText("Hash y Copia Segura")).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByText("Multi-Hash e Imagen Raw"));
+    fireEvent.click(screen.getByText("Hash y Copia Segura"));
     fireEvent.click(screen.getByText("Calcular Multi-Hash"));
     await waitFor(() => {
       expect(screen.getByText(/9f86d081884c7d659a2feaa0c55ad015/i)).toBeInTheDocument();
@@ -96,27 +193,6 @@ describe("Aegis Forensic Write Blocker Console", () => {
     fireEvent.click(screen.getByRole("button", { name: "Adquirir Imagen Raw (Solo Lectura)" }));
     await waitFor(() => {
       expect(screen.getByText(/VERIFIED MATCH: PASS \(100%\)/i)).toBeInTheDocument();
-    });
-  });
-
-  it("renders 4th KPI, Master-Detail inspector, live Self-Test, Read-Only SMART, and DriverHealth footer", async () => {
-    render(<App />);
-    await waitFor(() => {
-      expect(screen.getByText("Escrituras Rechazadas")).toBeInTheDocument();
-      expect(screen.getByText("Inspector Pericial de Dispositivo")).toBeInTheDocument();
-      expect(screen.getByText(/aegis_virtual_hal/i)).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByText("Verificar Bloqueo Real (Self-Test)"));
-    await waitFor(() => {
-      expect(screen.getByText("AUTO-PRUEBA APROBADA")).toBeInTheDocument();
-      expect(screen.getByText(/LBA 0: EB 52 90/i)).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByText("Leer SMART (Solo Lectura)"));
-    await waitFor(() => {
-      expect(screen.getByText(/SMART: HEALTHY/i)).toBeInTheDocument();
-      expect(screen.getByText(/Temperatura: 32°C/i)).toBeInTheDocument();
     });
   });
 });

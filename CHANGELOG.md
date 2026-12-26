@@ -4,6 +4,17 @@ All notable changes to **Aegis Forensic Write Blocker (`aegis-forensic-wb`)** ar
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-26
+
+### Fixed & Improved (macOS FSKit/NTFS Support & 6-Digit OTP PIN Confirmation)
+- **macOS FSKit-Compatible `diskutil` Remount & Native NTFS Diagnostic (`native/macos/diskarb_hal.cpp`)**:
+  - Replaced `/sbin/mount -u` as the primary external remount path with user-space DiskArbitration `/usr/sbin/diskutil unmount` + `/usr/sbin/diskutil mount [readOnly]` via `posix_spawn` (no shell), supporting macOS 15+ FSKit (`exFAT`, `FAT32`/`msdos`, `APFS`, `HFS+`) without repeated administrator password prompts.
+  - Added explicit detection of Apple's built-in read-only `ntfs` driver on macOS so attempting to enable Read/Write on an NTFS USB drive immediately explains in plain Spanish that macOS only reads NTFS natively (recommending `exFAT`/`FAT32` for Mac write access) instead of throwing a cryptic mount error.
+  - Improved generic USB controller naming (`VendorCo` / `ProductCode`) to human-readable labels.
+- **6-Digit Numeric OTP PIN Confirmation & 1-Click Quick Reasons (`crates/aegis-core/src/service.rs`, `crates/aegis-daemon/src/main.rs`, `desktop/src-tauri/src/lib.rs`, `desktop/src/App.tsx`)**:
+  - Added backend-issued, single-use 6-digit numeric PIN challenges (`issue_authorization_pin` / `POST /api/v1/devices/auth-pin`) with 10-minute expiry while keeping `AUTHORIZE-RW-<device_id>` backwards-compatible for CLI automation.
+  - Redesigned the 2-step confirmation modal with 3 one-click reason chips in Step 1 and 6 auto-advancing numeric OTP boxes in Step 2, plus a proactive macOS NTFS informational banner in both the Device Inspector and modal.
+
 ## [1.1.1] - 2026-12-25
 
 ### Fixed & Improved (macOS APFS Consolidation, Native Elevation & Intuitive UX)

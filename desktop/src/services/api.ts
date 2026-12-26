@@ -34,6 +34,7 @@ let fallbackExaminer: ExaminerProfile = {
 };
 
 let fallbackAutoBlock = true;
+const fallbackPendingPins = new Map<string, string>();
 
 const fallbackDevices: StorageDevice[] = [
   {
@@ -192,7 +193,7 @@ export const forensicsApi = {
     if (isTauriRuntime()) return tauriInvoke<EngineStatus>("get_status");
     return {
       platform: "web-preview",
-      version: "1.1.1",
+      version: "1.1.2",
       auto_block_new_devices: fallbackAutoBlock,
       audit_chain_valid: true,
       audit_entry_count: fallbackAudit.length,
@@ -229,6 +230,18 @@ export const forensicsApi = {
     return { ...dev };
   },
 
+  async issueAuthorizationPin(deviceId: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string>("issue_authorization_pin", { deviceId });
+    }
+    const dev = fallbackDevices.find((d) => d.device_id === deviceId);
+    if (!dev) throw new Error("Device not found");
+    if (dev.is_boot_disk) throw new Error("Cannot authorize boot disk");
+    const pin = String(Math.floor(100000 + Math.random() * 900000));
+    fallbackPendingPins.set(deviceId, pin);
+    return pin;
+  },
+
   async authorizeDestination(
     deviceId: string,
     justification: string,
@@ -248,8 +261,15 @@ export const forensicsApi = {
     if (justification.trim().length < 8) {
       throw new Error("Mandatory forensic justification must be at least 8 characters");
     }
-    if (confirmationToken.trim() !== `AUTHORIZE-RW-${deviceId}`) {
-      throw new Error(`Invalid confirmation token. Expected 'AUTHORIZE-RW-${deviceId}'`);
+    const cleanToken = confirmationToken.trim();
+    const expectedPin = fallbackPendingPins.get(deviceId);
+    const isPinValid = Boolean(expectedPin && cleanToken === expectedPin);
+    const isLegacyTokenValid = cleanToken === `AUTHORIZE-RW-${deviceId}`;
+    if (!isPinValid && !isLegacyTokenValid) {
+      throw new Error("Invalid 6-digit security PIN or confirmation token");
+    }
+    if (isPinValid) {
+      fallbackPendingPins.delete(deviceId);
     }
     dev.state = "AUTHORIZED_DESTINATION";
     dev.last_authorization_reason = justification.trim();

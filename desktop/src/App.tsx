@@ -2,11 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Copy,
   Cpu,
   Download,
   FileCheck2,
@@ -51,6 +49,10 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+function cleanErrorMessage(raw: string): string {
+  return raw.replace(/^Native HAL error:\s*/i, "").replace(/^Hal error:\s*/i, "").trim();
+}
+
 export default function App() {
   const [lang, setLang] = useState<Lang>("es");
   const t = TRANSLATIONS[lang];
@@ -77,13 +79,14 @@ export default function App() {
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerInfo, setBannerInfo] = useState<string | null>(null);
 
-  // Double-confirmation modal state
+  // Double-confirmation modal state (1-click reasons + 6-digit OTP PIN)
   const [authDevice, setAuthDevice] = useState<StorageDevice | null>(null);
   const [authReason, setAuthReason] = useState("");
-  const [authToken, setAuthToken] = useState("");
+  const [expectedPin, setExpectedPin] = useState("");
+  const [pinDigits, setPinDigits] = useState<string[]>(["", "", "", "", "", ""]);
   const [authRememberPolicy, setAuthRememberPolicy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [tokenCopied, setTokenCopied] = useState(false);
+  const pinInputRefs = useRef<Array<HTMLInputElement | null>>([]);
 
   // Examiner profile modal state
   const [showExaminerModal, setShowExaminerModal] = useState(false);
@@ -211,10 +214,116 @@ export default function App() {
   const simToggleText = t.simToggleLabel.replace("{count}", String(simCount));
   const simBannerBodyText = t.simBannerBody.replace("{count}", String(simCount));
 
-  const expectedAuthToken = authDevice ? `AUTHORIZE-RW-${authDevice.device_id}` : "";
+  const isMacPlatform =
+    status?.platform === "macos" || status?.driver_health?.platform === "macos";
+
+  const isMacReadOnlyNtfs = (dev: StorageDevice | null): boolean => {
+    if (!dev || !isMacPlatform) return false;
+    const summary = (dev.partitions_summary ?? "").toLowerCase();
+    const mnt = (dev.mount_point ?? "").toLowerCase();
+    return summary === "ntfs" || mnt.includes("· ntfs]");
+  };
+
+  const joinedPin = pinDigits.join("");
   const isReasonValid = authReason.trim().length >= 8;
-  const isTokenMatched = authDevice !== null && authToken.trim() === expectedAuthToken;
+  const isPinComplete = joinedPin.length === 6;
+  const isTokenMatched =
+    authDevice !== null && expectedPin.length === 6 && joinedPin === expectedPin;
   const canConfirmAuth = isReasonValid && isTokenMatched;
+
+  const requestNewPinForDevice = async (deviceId: string) => {
+    try {
+      const pin = await forensicsApi.issueAuthorizationPin(deviceId);
+      setExpectedPin(pin);
+      setPinDigits(["", "", "", "", "", ""]);
+      setAuthError(null);
+      setTimeout(() => {
+        pinInputRefs.current[0]?.focus();
+      }, 20);
+    } catch (err) {
+      setAuthError(cleanErrorMessage(err instanceof Error ? err.message : String(err)));
+    }
+  };
+
+  const openAuthModalForDevice = (dev: StorageDevice) => {
+    setAuthDevice(dev);
+    setAuthReason("");
+    setExpectedPin("");
+    setPinDigits(["", "", "", "", "", ""]);
+    setAuthRememberPolicy(false);
+    setAuthError(null);
+    void requestNewPinForDevice(dev.device_id);
+  };
+
+  const handlePinDigitChange = (index: number, rawValue: string) => {
+    const digitsOnly = rawValue.replace(/\D/g, "");
+    if (!digitsOnly) {
+      setPinDigits((prev) => {
+        const next = [...prev];
+        next[index] = "";
+        return next;
+      });
+      return;
+    }
+    if (digitsOnly.length > 1) {
+      // Handle autofill or multi-character input into a single box
+      setPinDigits((prev) => {
+        const next = [...prev];
+        for (let offset = 0; offset < digitsOnly.length && index + offset < 6; offset += 1) {
+          next[index + offset] = digitsOnly[offset];
+        }
+        return next;
+      });
+      const nextFocus = Math.min(5, index + digitsOnly.length);
+      pinInputRefs.current[nextFocus]?.focus();
+      return;
+    }
+    setPinDigits((prev) => {
+      const next = [...prev];
+      next[index] = digitsOnly;
+      return next;
+    });
+    if (index < 5) {
+      pinInputRefs.current[index + 1]?.focus();
+    }
+  };
+
+  const handlePinKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Backspace") {
+      if (pinDigits[index]) {
+        setPinDigits((prev) => {
+          const next = [...prev];
+          next[index] = "";
+          return next;
+        });
+      } else if (index > 0) {
+        setPinDigits((prev) => {
+          const next = [...prev];
+          next[index - 1] = "";
+          return next;
+        });
+        pinInputRefs.current[index - 1]?.focus();
+      }
+    } else if (e.key === "ArrowLeft" && index > 0) {
+      pinInputRefs.current[index - 1]?.focus();
+    } else if (e.key === "ArrowRight" && index < 5) {
+      pinInputRefs.current[index + 1]?.focus();
+    } else if (e.key === "Enter" && canConfirmAuth) {
+      void handleConfirmAuthorize();
+    }
+  };
+
+  const handlePinPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pasted = e.clipboardData.getData("text").replace(/\D/g, "").slice(0, 6);
+    if (!pasted) return;
+    e.preventDefault();
+    const next = ["", "", "", "", "", ""];
+    for (let i = 0; i < pasted.length; i += 1) {
+      next[i] = pasted[i];
+    }
+    setPinDigits(next);
+    pinInputRefs.current[Math.min(5, pasted.length)]?.focus();
+  };
 
   const toggleSimulation = (next: boolean) => {
     setShowSimulation(next);
@@ -259,19 +368,6 @@ export default function App() {
     }
   };
 
-  const handleCopyToken = async () => {
-    if (!expectedAuthToken) return;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(expectedAuthToken);
-      }
-      setTokenCopied(true);
-      setTimeout(() => setTokenCopied(false), 2000);
-    } catch {
-      // Fallback: manual copy remains available via select-all code block
-    }
-  };
-
   const handleConfirmAuthorize = async () => {
     if (!authDevice) return;
     try {
@@ -279,17 +375,17 @@ export default function App() {
       await forensicsApi.authorizeDestination(
         authDevice.device_id,
         authReason,
-        authToken,
+        joinedPin,
         authRememberPolicy
       );
       setAuthDevice(null);
       setAuthReason("");
-      setAuthToken("");
+      setExpectedPin("");
+      setPinDigits(["", "", "", "", "", ""]);
       setAuthRememberPolicy(false);
-      setTokenCopied(false);
       await refreshAll(false);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : String(err));
+      setAuthError(cleanErrorMessage(err instanceof Error ? err.message : String(err)));
     }
   };
 
@@ -854,12 +950,7 @@ export default function App() {
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         setSelectedDeviceId(dev.device_id);
-                                        setAuthDevice(dev);
-                                        setAuthReason("");
-                                        setAuthToken("");
-                                        setAuthRememberPolicy(false);
-                                        setAuthError(null);
-                                        setTokenCopied(false);
+                                        openAuthModalForDevice(dev);
                                       }}
                                       className="px-2.5 py-1 rounded bg-red-900/70 hover:bg-red-800 border border-red-500/60 text-red-100 text-[11px] font-semibold flex items-center gap-1"
                                     >
@@ -996,9 +1087,16 @@ export default function App() {
                                 </div>
                               </div>
 
+                              {isMacReadOnlyNtfs(dev) && (
+                                <div className="text-xs text-amber-200 bg-amber-950/40 border border-amber-500/50 rounded px-3 py-2 space-y-0.5">
+                                  <div className="font-bold text-amber-300">{t.macNtfsNoticeTitle}</div>
+                                  <div>{t.macNtfsNoticeBody}</div>
+                                </div>
+                              )}
+
                               {dev.enforcement_error && (
                                 <div className="text-xs text-red-200 bg-red-950/60 border border-red-500/60 rounded px-2.5 py-1.5 font-medium">
-                                  {dev.enforcement_error}
+                                  {cleanErrorMessage(dev.enforcement_error)}
                                 </div>
                               )}
 
@@ -1212,14 +1310,7 @@ export default function App() {
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setAuthDevice(dev);
-                                  setAuthReason("");
-                                  setAuthToken("");
-                                  setAuthRememberPolicy(false);
-                                  setAuthError(null);
-                                  setTokenCopied(false);
-                                }}
+                                onClick={() => openAuthModalForDevice(dev)}
                                 className="px-3 py-1.5 rounded bg-red-900/70 hover:bg-red-800 border border-red-500/60 text-red-100 text-xs font-semibold flex items-center gap-1.5"
                               >
                                 <Unlock className="w-3.5 h-3.5" />
@@ -1536,26 +1627,50 @@ export default function App() {
               {t.modalAuthWarning}
             </p>
 
-            {/* Step 1: Forensic Justification */}
-            <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-200">
-                {t.modalStep1Title}
-                <input
-                  type="text"
-                  value={authReason}
-                  onChange={(e) => setAuthReason(e.target.value)}
-                  placeholder={t.modalReasonPlaceholder}
-                  className="mt-1.5 w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-xs text-white focus:border-emerald-400 focus:outline-none"
-                />
-              </label>
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setAuthReason(t.modalQuickTemplateValue)}
-                  className="text-sky-400 hover:text-sky-300 underline text-left"
-                >
-                  {t.modalQuickTemplateBtn}
-                </button>
+            {isMacReadOnlyNtfs(authDevice) && (
+              <div className="rounded-lg border border-amber-500/50 bg-amber-950/40 p-3 text-xs text-amber-100 space-y-1">
+                <div className="font-bold text-amber-300">{t.macNtfsNoticeTitle}</div>
+                <p className="leading-relaxed">{t.macNtfsNoticeBody}</p>
+              </div>
+            )}
+
+            {/* Step 1: 1-Click Quick Reasons + Custom Justification */}
+            <div className="space-y-2">
+              <div className="text-xs font-bold text-slate-200">{t.modalStep1Title}</div>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    [t.modalQuickReason1Label, t.modalQuickReason1Value],
+                    [t.modalQuickReason2Label, t.modalQuickReason2Value],
+                    [t.modalQuickReason3Label, t.modalQuickReason3Value],
+                  ] as const
+                ).map(([chipLabel, chipVal]) => {
+                  const selected = authReason.trim() === chipVal;
+                  return (
+                    <button
+                      key={chipLabel}
+                      type="button"
+                      onClick={() => setAuthReason(chipVal)}
+                      className={`px-2.5 py-1.5 rounded-md text-[11px] font-semibold border transition-colors ${
+                        selected
+                          ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
+                          : "bg-slate-950 border-slate-700 text-slate-300 hover:border-sky-400 hover:text-white"
+                      }`}
+                    >
+                      {chipLabel}
+                    </button>
+                  );
+                })}
+              </div>
+              <input
+                type="text"
+                value={authReason}
+                onChange={(e) => setAuthReason(e.target.value)}
+                placeholder={t.modalReasonPlaceholder}
+                aria-label={t.modalStep1Title}
+                className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-xs text-white focus:border-emerald-400 focus:outline-none"
+              />
+              <div className="flex justify-end text-[11px]">
                 <span className={isReasonValid ? "text-emerald-400 font-semibold" : "text-amber-300"}>
                   {isReasonValid
                     ? `✓ ${t.modalStep1Valid}`
@@ -1564,46 +1679,72 @@ export default function App() {
               </div>
             </div>
 
-            {/* Step 2: Guided Confirmation Code */}
-            <div className="space-y-2 pt-2 border-t border-slate-800">
+            {/* Step 2: 6-Digit Numeric OTP PIN Confirmation */}
+            <div className="space-y-2.5 pt-2 border-t border-slate-800">
               <div className="text-xs font-bold text-slate-200">{t.modalStep2Title}</div>
               <p className="text-xs text-slate-400 leading-relaxed">{t.modalStep2Instruction}</p>
-              <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-950 border border-amber-500/40 px-3 py-2">
-                <code className="text-sm font-mono font-bold text-amber-300 select-all">
-                  {expectedAuthToken}
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-950 border border-amber-500/40 px-4 py-2.5">
+                <code
+                  data-testid="expected-auth-pin"
+                  className="text-xl font-mono font-extrabold tracking-[0.25em] text-amber-300 select-none"
+                >
+                  {expectedPin.length === 6
+                    ? `${expectedPin.slice(0, 3)} ${expectedPin.slice(3)}`
+                    : "··· ···"}
                 </code>
                 <button
                   type="button"
-                  onClick={handleCopyToken}
+                  onClick={() => void requestNewPinForDevice(authDevice.device_id)}
                   className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center gap-1.5 shrink-0"
                 >
-                  {tokenCopied ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-emerald-400" />
-                      <span className="text-emerald-300">{t.modalTokenCopied}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>{t.modalCopyToken}</span>
-                    </>
-                  )}
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{t.modalPinRefreshBtn}</span>
                 </button>
               </div>
-              <input
-                type="text"
-                value={authToken}
-                onChange={(e) => setAuthToken(e.target.value)}
-                placeholder={t.modalTokenPlaceholder}
-                aria-label={t.modalStep2Title}
-                className="w-full px-3 py-2 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:border-amber-400 focus:outline-none"
-              />
+
+              <div className="flex items-center justify-center gap-2 pt-1">
+                {pinDigits.map((digit, idx) => (
+                  <input
+                    key={idx}
+                    ref={(el) => {
+                      pinInputRefs.current[idx] = el;
+                    }}
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    value={digit}
+                    onChange={(e) => handlePinDigitChange(idx, e.target.value)}
+                    onKeyDown={(e) => handlePinKeyDown(idx, e)}
+                    onPaste={handlePinPaste}
+                    aria-label={`${t.modalPinDigitAria} ${idx + 1}`}
+                    className={`w-11 h-12 text-center text-lg font-mono font-bold rounded-lg bg-slate-950 border-2 text-white focus:outline-none transition-colors ${
+                      isTokenMatched
+                        ? "border-emerald-400 text-emerald-300"
+                        : isPinComplete
+                          ? "border-red-500 text-red-300"
+                          : digit
+                            ? "border-amber-400"
+                            : "border-slate-700 focus:border-amber-400"
+                    }`}
+                  />
+                ))}
+              </div>
+
               <div
-                className={`text-[11px] font-semibold ${
-                  isTokenMatched ? "text-emerald-400" : "text-slate-400"
+                className={`text-[11px] font-semibold text-center ${
+                  isTokenMatched
+                    ? "text-emerald-400"
+                    : isPinComplete
+                      ? "text-red-400"
+                      : "text-slate-400"
                 }`}
               >
-                {isTokenMatched ? `✓ ${t.modalTokenMatched}` : t.modalTokenMismatch}
+                {isTokenMatched
+                  ? `✓ ${t.modalTokenMatched}`
+                  : isPinComplete
+                    ? `✕ ${t.modalTokenMismatch}`
+                    : t.modalPinPending}
               </div>
 
               {authDevice.identity_persistable && (
@@ -1711,7 +1852,7 @@ export default function App() {
           </div>
           <div>
             {status?.driver_health?.os_version ?? status?.platform ?? "aegis"} · v
-            {status?.version ?? "1.1.1"}
+            {status?.version ?? "1.1.2"}
           </div>
         </div>
       </footer>

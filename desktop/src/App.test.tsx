@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import App from "./App";
 
-describe("Aegis Forensic Write Blocker Console v1.1.1", () => {
+describe("Aegis Forensic Write Blocker Console v1.1.2", () => {
   it("renders clean Empty State (0 external drives) and dedicated internal system disk section by default", async () => {
     render(<App />);
     expect(screen.getByText("Aegis Forensic Write Blocker")).toBeInTheDocument();
@@ -57,9 +57,9 @@ describe("Aegis Forensic Write Blocker Console v1.1.1", () => {
       expect(screen.getByText("Externos con Escritura Permitida")).toBeInTheDocument();
       expect(screen.getByText("Intentos de Escritura Bloqueados")).toBeInTheDocument();
 
-      // DriverHealth footer with v1.1.1
+      // DriverHealth footer with v1.1.2
       expect(screen.getByText(/aegis_virtual_hal/i)).toBeInTheDocument();
-      expect(screen.getByText(/v1\.1\.1/i)).toBeInTheDocument();
+      expect(screen.getByText(/v1\.1\.2/i)).toBeInTheDocument();
     });
   });
 
@@ -124,7 +124,7 @@ describe("Aegis Forensic Write Blocker Console v1.1.1", () => {
       expect(screen.getByText(/Temperatura: 32°C/i)).toBeInTheDocument();
     });
 
-    // 2-step confirmation modal for Permitir Escritura
+    // 2-step confirmation modal for Permitir Escritura (1-click reason + 6-digit OTP PIN)
     fireEvent.click(screen.getAllByText("Permitir Escritura")[0]);
     expect(
       screen.getByText(/Confirmación en 2 Pasos — Permitir Escritura en Disco Externo/i)
@@ -133,15 +133,36 @@ describe("Aegis Forensic Write Blocker Console v1.1.1", () => {
     const confirmBtn = screen.getByRole("button", { name: "Confirmar y Permitir Escritura" });
     expect(confirmBtn).toBeDisabled();
 
-    // Step 1: Use quick template button
-    fireEvent.click(screen.getByText(/Usar motivo estándar/i));
+    // Wait for 6-digit PIN to be issued
+    let issuedPin = "";
+    await waitFor(() => {
+      const pinText = screen.getByTestId("expected-auth-pin").textContent ?? "";
+      issuedPin = pinText.replace(/\s+/g, "");
+      expect(issuedPin).toMatch(/^\d{6}$/);
+    });
+
+    // Step 1: Click quick reason chip
+    fireEvent.click(screen.getByRole("button", { name: "Guardar imagen forense" }));
     expect(confirmBtn).toBeDisabled();
 
-    // Step 2: Enter exact confirmation code
-    const tokenInput = screen.getByPlaceholderText(
-      /Escriba o pegue aquí el código mostrado arriba/i
-    );
-    fireEvent.change(tokenInput, { target: { value: "AUTHORIZE-RW-virt-usb-01" } });
+    // Step 2: Wrong 6 digits keep button disabled
+    const wrongPin = issuedPin === "111111" ? "222222" : "111111";
+    for (let i = 0; i < 6; i += 1) {
+      fireEvent.change(screen.getByLabelText(`PIN dígito ${i + 1}`), {
+        target: { value: wrongPin[i] },
+      });
+    }
+    expect(confirmBtn).toBeDisabled();
+    expect(
+      screen.getByText(/El PIN ingresado no coincide con los 6 dígitos mostrados arriba/i)
+    ).toBeInTheDocument();
+
+    // Enter exact 6-digit PIN across the 6 OTP boxes
+    for (let i = 0; i < 6; i += 1) {
+      fireEvent.change(screen.getByLabelText(`PIN dígito ${i + 1}`), {
+        target: { value: issuedPin[i] },
+      });
+    }
     expect(confirmBtn).toBeEnabled();
 
     fireEvent.click(confirmBtn);

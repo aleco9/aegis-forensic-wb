@@ -108,6 +108,38 @@ mod tests {
     }
 
     #[test]
+    fn six_digit_pin_challenge_is_verified_and_single_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = AegisForensicEngine::new(dir.path()).unwrap();
+
+        let pin = engine.issue_authorization_pin("virt-usb-01").unwrap();
+        assert_eq!(pin.len(), 6);
+        assert!(pin.chars().all(|c| c.is_ascii_digit()));
+
+        // Incorrect 6-digit PIN is rejected
+        let wrong_pin = if pin == "111111" { "222222" } else { "111111" };
+        assert!(engine
+            .authorize_destination("virt-usb-01", "Clean destination drive for case", wrong_pin)
+            .is_err());
+
+        // Matching 6-digit PIN succeeds
+        let authorized = engine
+            .authorize_destination("virt-usb-01", "Clean destination drive for case", &pin)
+            .unwrap();
+        assert_eq!(
+            authorized.state,
+            DeviceProtectionState::AuthorizedDestination
+        );
+
+        // Re-lock and verify replaying the consumed PIN fails
+        let relocked = engine.block_device("virt-usb-01").unwrap();
+        assert_eq!(relocked.state, DeviceProtectionState::WriteBlocked);
+        assert!(engine
+            .authorize_destination("virt-usb-01", "Clean destination drive for case", &pin)
+            .is_err());
+    }
+
+    #[test]
     fn hash_chain_audit_ledger_detects_tampering() {
         let ledger = HashChainAuditLedger::in_memory();
         ledger

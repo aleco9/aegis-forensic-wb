@@ -202,6 +202,17 @@ fn block_device(state: State<'_, AppState>, device_id: String) -> Result<Storage
 }
 
 #[tauri::command]
+fn issue_authorization_pin(
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<String, String> {
+    state
+        .engine
+        .issue_authorization_pin(&device_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn authorize_destination(
     state: State<'_, AppState>,
     device_id: String,
@@ -389,6 +400,7 @@ pub fn run() {
             get_runtime_info,
             scan_devices,
             block_device,
+            issue_authorization_pin,
             authorize_destination,
             verify_device_write_block,
             read_device_smart,

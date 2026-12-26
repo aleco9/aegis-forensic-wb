@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineStatus {
@@ -50,6 +52,7 @@ pub struct AegisForensicEngine {
     authorized_physical_destinations: Mutex<HashMap<String, String>>,
     auto_block_attempted: Mutex<HashSet<String>>,
     physical_enforcement_errors: Mutex<HashMap<String, String>>,
+    pending_auth_pins: Mutex<HashMap<String, (String, Instant)>>,
     data_dir: PathBuf,
     virtual_workdir: PathBuf,
 }
@@ -108,6 +111,7 @@ impl AegisForensicEngine {
             authorized_physical_destinations: Mutex::new(HashMap::new()),
             auto_block_attempted: Mutex::new(HashSet::new()),
             physical_enforcement_errors: Mutex::new(HashMap::new()),
+            pending_auth_pins: Mutex::new(HashMap::new()),
             data_dir: dir,
             virtual_workdir,
         };
@@ -494,6 +498,47 @@ impl AegisForensicEngine {
         Ok(updated)
     }
 
+    pub fn issue_authorization_pin(&self, device_id: &str) -> AegisResult<String> {
+        let devices = self.list_devices_read_only()?;
+        let dev = devices
+            .into_iter()
+            .find(|d| d.device_id == device_id || d.device_path == device_id)
+            .ok_or_else(|| AegisError::DeviceNotFound(device_id.to_string()))?;
+
+        if dev.is_boot_disk || dev.state == DeviceProtectionState::TrustedSystem {
+            return Err(AegisError::BootDiskProtectionViolation(dev.device_id));
+        }
+
+        let pin = format!("{:06}", 100_000 + (Uuid::new_v4().as_u128() % 900_000));
+        self.pending_auth_pins
+            .lock()
+            .expect("pending_auth_pins poisoned")
+            .insert(dev.device_id, (pin.clone(), Instant::now()));
+        Ok(pin)
+    }
+
+    fn verify_pin_challenge(&self, device_id: &str, token: &str) -> bool {
+        let clean = token.trim();
+        if clean.len() != 6 || !clean.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        let pins = self
+            .pending_auth_pins
+            .lock()
+            .expect("pending_auth_pins poisoned");
+        if let Some((stored_pin, issued_at)) = pins.get(device_id) {
+            return stored_pin == clean && issued_at.elapsed() < Duration::from_secs(600);
+        }
+        false
+    }
+
+    fn consume_pin_challenge(&self, device_id: &str) {
+        self.pending_auth_pins
+            .lock()
+            .expect("pending_auth_pins poisoned")
+            .remove(device_id);
+    }
+
     pub fn authorize_destination(
         &self,
         device_id: &str,
@@ -517,11 +562,20 @@ impl AegisForensicEngine {
     ) -> AegisResult<StorageDevice> {
         let virt_list = self.virtual_adapter.list_devices()?;
         if virt_list.iter().any(|d| d.device_id == device_id) {
+            let pin_matched = self.verify_pin_challenge(device_id, confirmation_token);
+            let effective_token = if pin_matched {
+                DeviceProtectionStateMachine::expected_confirmation_token(device_id)
+            } else {
+                confirmation_token.trim().to_string()
+            };
             let mut updated = self.virtual_adapter.authorize_destination(
                 device_id,
                 justification,
-                confirmation_token,
+                &effective_token,
             )?;
+            if pin_matched {
+                self.consume_pin_challenge(device_id);
+            }
             if remember_policy && updated.identity_persistable {
                 let mut cfg = self.policy_config.lock().expect("policy poisoned");
                 cfg.trusted_devices
@@ -585,12 +639,21 @@ impl AegisForensicEngine {
             .into_iter()
             .find(|d| d.device_id == device_id || d.device_path == device_id)
             .ok_or_else(|| AegisError::DeviceNotFound(device_id.to_string()))?;
+        let pin_matched = self.verify_pin_challenge(&dev.device_id, confirmation_token);
+        let effective_token = if pin_matched {
+            DeviceProtectionStateMachine::expected_confirmation_token(&dev.device_id)
+        } else {
+            confirmation_token.trim().to_string()
+        };
         DeviceProtectionStateMachine::transition_to_authorized_destination(
             &mut dev,
             justification,
-            confirmation_token,
+            &effective_token,
         )?;
         self.os_adapter.set_write_blocked(device_id, false)?;
+        if pin_matched {
+            self.consume_pin_challenge(&dev.device_id);
+        }
         self.authorized_physical_destinations
             .lock()
             .expect("authorized_physical_destinations poisoned")

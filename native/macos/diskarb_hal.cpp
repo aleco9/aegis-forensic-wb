@@ -154,6 +154,39 @@ bool is_safe_volumes_mount_point(const std::string& mount_point) {
     return true;
 }
 
+bool is_safe_disk_device_path(const char* device_path) {
+    if (!device_path || std::strncmp(device_path, "/dev/disk", 9) != 0) {
+        return false;
+    }
+    const char* p = device_path + 9;
+    if (*p == '\0' || !std::isdigit(static_cast<unsigned char>(*p))) {
+        return false;
+    }
+    while (*p != '\0') {
+        if (!std::isdigit(static_cast<unsigned char>(*p)) && *p != 's') {
+            return false;
+        }
+        ++p;
+    }
+    return true;
+}
+
+int run_posix_cmd(const char* bin_path, char* const argv[]) {
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, bin_path, nullptr, nullptr, argv, environ);
+    if (rc != 0) {
+        return -1;
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        return -2;
+    }
+    if (!WIFEXITED(status)) {
+        return -3;
+    }
+    return WEXITSTATUS(status);
+}
+
 bool is_noninteractive_env() {
     const char* ci = std::getenv("CI");
     if (ci && ci[0] != '\0') return true;
@@ -417,13 +450,21 @@ extern "C" int aegis_hal_enumerate_devices(
         }
 
         if (!model_str.empty()) {
-            copy_cstr(d.model, sizeof(d.model), model_str);
+            const std::string lower_model = to_lower_ascii(model_str);
+            if (lower_model == "productcode" || lower_model == "usb disk" || lower_model == "storage media") {
+                copy_cstr(d.model, sizeof(d.model), "Memoria USB Externa (" + model_str + ")");
+            } else {
+                copy_cstr(d.model, sizeof(d.model), model_str);
+            }
         }
 
-        if (vendor_str.empty() || to_lower_ascii(vendor_str) == "usb") {
+        const std::string lower_vendor = to_lower_ascii(vendor_str);
+        if (vendor_str.empty() || lower_vendor == "usb" || lower_vendor == "vendorco" || lower_vendor == "generic") {
             std::string inferred = infer_vendor_from_model(model_str);
             if (!inferred.empty()) {
                 vendor_str = inferred;
+            } else if (lower_vendor == "vendorco" || lower_vendor == "generic") {
+                vendor_str = "USB Gen\xC3\xA9rico";
             }
         }
         if (!vendor_str.empty()) {
@@ -534,8 +575,8 @@ extern "C" int aegis_hal_set_read_only(
     char* err_buf,
     size_t err_buf_len
 ) {
-    if (!device_path || std::strncmp(device_path, "/dev/disk", 9) != 0) {
-        copy_cstr(err_buf, err_buf_len, "Refusing non-disk device path on macOS HAL");
+    if (!is_safe_disk_device_path(device_path)) {
+        copy_cstr(err_buf, err_buf_len, "Refusing non-disk or unsafe device path on macOS HAL");
         return -1;
     }
 
@@ -547,6 +588,8 @@ extern "C" int aegis_hal_set_read_only(
     }
 
     std::string mount_point;
+    std::string fs_type;
+    bool currently_ro = false;
     struct statfs* mounts = nullptr;
     int mount_count = getmntinfo(&mounts, MNT_NOWAIT);
     for (int i = 0; i < mount_count; ++i) {
@@ -556,6 +599,8 @@ extern "C" int aegis_hal_set_read_only(
                 return -3;
             }
             mount_point = mounts[i].f_mntonname;
+            fs_type = to_lower_ascii(trim_whitespace(mounts[i].f_fstypename));
+            currently_ro = (mounts[i].f_flags & MNT_RDONLY) != 0;
             break;
         }
     }
@@ -584,32 +629,106 @@ extern "C" int aegis_hal_set_read_only(
     }
 
     if (mount_point.empty()) {
-        copy_cstr(err_buf, err_buf_len, "Target macOS device is not mounted");
+        copy_cstr(err_buf, err_buf_len, "El dispositivo externo no esta montado actualmente en macOS.");
         return -5;
     }
 
-    const char* opts = enable_ro ? "rdonly,noatime" : "rw";
+    // Idempotency shortcut: already in requested state
+    if ((enable_ro != 0 && currently_ro) || (enable_ro == 0 && !currently_ro)) {
+        return 0;
+    }
 
+    // macOS native Apple NTFS driver (fskit/ntfs) is strictly read-only by OS design
+    if (enable_ro == 0 && fs_type == "ntfs") {
+        copy_cstr(
+            err_buf,
+            err_buf_len,
+            "Este USB tiene formato NTFS (Windows). macOS de fabrica solo permite leer NTFS, no escribir. Para guardar archivos desde Mac use un USB exFAT o FAT32."
+        );
+        return -9;
+    }
+
+    if (!is_safe_volumes_mount_point(mount_point)) {
+        copy_cstr(
+            err_buf,
+            err_buf_len,
+            "Refusing remount for non-/Volumes or unsafe macOS mount point"
+        );
+        return -4;
+    }
+
+    // Primary path: user-space DiskArbitration remount via /usr/sbin/diskutil
+    // Works with macOS 15+ FSKit (exfat, msdos/FAT32, apfs, hfs) without requiring a password prompt.
+    {
+        int unmount_rc = -1;
+        if (enable_ro != 0) {
+            char* unmount_argv[] = {
+                const_cast<char*>("/usr/sbin/diskutil"),
+                const_cast<char*>("unmount"),
+                const_cast<char*>("force"),
+                const_cast<char*>(device_path),
+                nullptr
+            };
+            unmount_rc = run_posix_cmd("/usr/sbin/diskutil", unmount_argv);
+        } else {
+            char* unmount_argv[] = {
+                const_cast<char*>("/usr/sbin/diskutil"),
+                const_cast<char*>("unmount"),
+                const_cast<char*>(device_path),
+                nullptr
+            };
+            unmount_rc = run_posix_cmd("/usr/sbin/diskutil", unmount_argv);
+        }
+
+        if (unmount_rc == 0) {
+            int mount_rc = -1;
+            if (enable_ro != 0) {
+                char* mount_argv[] = {
+                    const_cast<char*>("/usr/sbin/diskutil"),
+                    const_cast<char*>("mount"),
+                    const_cast<char*>("readOnly"),
+                    const_cast<char*>(device_path),
+                    nullptr
+                };
+                mount_rc = run_posix_cmd("/usr/sbin/diskutil", mount_argv);
+            } else {
+                char* mount_argv[] = {
+                    const_cast<char*>("/usr/sbin/diskutil"),
+                    const_cast<char*>("mount"),
+                    const_cast<char*>(device_path),
+                    nullptr
+                };
+                mount_rc = run_posix_cmd("/usr/sbin/diskutil", mount_argv);
+            }
+
+            if (mount_rc == 0) {
+                int verified_ro = 0;
+                if (aegis_hal_get_read_only(device_path, &verified_ro, err_buf, err_buf_len) == 0 &&
+                    verified_ro == (enable_ro ? 1 : 0)) {
+                    return 0;
+                }
+            }
+        }
+    }
+
+    // Fallback: privileged diskutil remount when non-elevated unmount/mount failed
     if (geteuid() != 0) {
         if (is_noninteractive_env()) {
             copy_cstr(
                 err_buf,
                 err_buf_len,
-                "macOS DiskArbitration read-only remount (rdonly,noatime) requires root privileges (non-interactive mode)"
-            );
-            return -4;
-        }
-        if (!is_safe_volumes_mount_point(mount_point)) {
-            copy_cstr(
-                err_buf,
-                err_buf_len,
-                "Refusing privileged osascript remount for non-/Volumes or unsafe mount point"
+                "macOS DiskArbitration remount requires root privileges (non-interactive mode)"
             );
             return -4;
         }
 
+        const char* mode_flag = enable_ro ? "readOnly" : "readWrite";
         const char* script_body =
-            "do shell script \"/sbin/mount -u -o \" & quoted form of (item 1 of argv) & \" \" & quoted form of (item 2 of argv) with administrator privileges";
+            "if (item 1 of argv) is \"readOnly\" then\n"
+            "  do shell script \"/usr/sbin/diskutil unmount force \" & quoted form of (item 2 of argv) & \" && /usr/sbin/diskutil mount readOnly \" & quoted form of (item 2 of argv) with administrator privileges\n"
+            "else\n"
+            "  do shell script \"/usr/sbin/diskutil unmount \" & quoted form of (item 2 of argv) & \" && /usr/sbin/diskutil mount \" & quoted form of (item 2 of argv) with administrator privileges\n"
+            "end if";
         char* argv[] = {
             const_cast<char*>("/usr/bin/osascript"),
             const_cast<char*>("-e"),
@@ -619,24 +738,20 @@ extern "C" int aegis_hal_set_read_only(
             const_cast<char*>("-e"),
             const_cast<char*>("end run"),
             const_cast<char*>("--"),
-            const_cast<char*>(opts),
-            const_cast<char*>(mount_point.c_str()),
+            const_cast<char*>(mode_flag),
+            const_cast<char*>(device_path),
             nullptr
         };
-        pid_t pid = 0;
-        int rc = posix_spawn(&pid, "/usr/bin/osascript", nullptr, nullptr, argv, environ);
-        if (rc != 0) {
-            copy_cstr(err_buf, err_buf_len, "posix_spawn(/usr/bin/osascript) failed on macOS HAL");
-            return -6;
-        }
-        int status = 0;
-        waitpid(pid, &status, 0);
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            copy_cstr(err_buf, err_buf_len, "macOS administrator authorization cancelled or /sbin/mount -u failed");
+        if (run_posix_cmd("/usr/bin/osascript", argv) != 0) {
+            copy_cstr(
+                err_buf,
+                err_buf_len,
+                "No se pudo cambiar el modo del USB en macOS (permiso cancelado o archivos del USB abiertos en Finder). Cierre archivos abiertos e intente de nuevo."
+            );
             return -7;
         }
     } else {
-        // Privileged safe posix_spawn (no shell) calling /sbin/mount -u -o rdonly,noatime <mount_point>
+        const char* opts = enable_ro ? "rdonly,noatime" : "rw";
         char* argv[] = {
             const_cast<char*>("/sbin/mount"),
             const_cast<char*>("-u"),
@@ -645,16 +760,12 @@ extern "C" int aegis_hal_set_read_only(
             const_cast<char*>(mount_point.c_str()),
             nullptr
         };
-        pid_t pid = 0;
-        int rc = posix_spawn(&pid, "/sbin/mount", nullptr, nullptr, argv, environ);
-        if (rc != 0) {
-            copy_cstr(err_buf, err_buf_len, "posix_spawn(/sbin/mount) failed on macOS HAL");
-            return -6;
-        }
-        int status = 0;
-        waitpid(pid, &status, 0);
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            copy_cstr(err_buf, err_buf_len, "/sbin/mount -u remount returned non-zero exit status");
+        if (run_posix_cmd("/sbin/mount", argv) != 0) {
+            copy_cstr(
+                err_buf,
+                err_buf_len,
+                "No se pudo cambiar el modo del USB en macOS (/sbin/mount -u fallo). Cierre archivos abiertos e intente de nuevo."
+            );
             return -7;
         }
     }
@@ -662,7 +773,11 @@ extern "C" int aegis_hal_set_read_only(
     int verified_ro = 0;
     if (aegis_hal_get_read_only(device_path, &verified_ro, err_buf, err_buf_len) == 0) {
         if (enable_ro && !verified_ro) {
-            copy_cstr(err_buf, err_buf_len, "Volume still reports writable after macOS remount");
+            copy_cstr(err_buf, err_buf_len, "El volumen sigue reportando escritura tras el remontaje en macOS.");
+            return -8;
+        }
+        if (!enable_ro && verified_ro) {
+            copy_cstr(err_buf, err_buf_len, "macOS mantuvo el volumen en Solo Lectura (verifique que el sistema de archivos admita escritura en macOS).");
             return -8;
         }
     }

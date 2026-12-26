@@ -166,6 +166,21 @@ async fn post_verify_device(
     Ok(Json(serde_json::to_value(report).unwrap()))
 }
 
+async fn post_auth_pin(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<DeviceActionReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
+    let pin = state
+        .engine
+        .issue_authorization_pin(&req.device_id)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(serde_json::json!({
+        "device_id": req.device_id,
+        "pin": pin,
+        "expires_in_secs": 600
+    })))
+}
+
 async fn post_authorize_dest(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<AuthorizeDestReq>,
@@ -335,6 +350,7 @@ pub fn build_router(engine: Arc<AegisForensicEngine>, api_token: String) -> Rout
     let protected_routes = Router::new()
         .route("/api/v1/devices/block", post(post_block))
         .route("/api/v1/devices/verify", post(post_verify_device))
+        .route("/api/v1/devices/auth-pin", post(post_auth_pin))
         .route("/api/v1/devices/authorize-dest", post(post_authorize_dest))
         .route("/api/v1/devices/block-all", post(post_block_all))
         .route("/api/v1/policy/auto-block", post(post_auto_block))
